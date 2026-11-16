@@ -1,0 +1,166 @@
+# SecureID Core — despliegue reproducible (Ubuntu Server 22.04 LTS + Docker Engine + Compose v2)
+#
+#   docker compose up -d --build          ← único comando necesario
+#
+# Primer arranque: `init` genera llaves/contraseñas en volúmenes → `db`/`redis` arrancan con ellas →
+# `migrate` aplica Alembic y crea cuentas demo → `app` queda healthy en http://<ip-vm>:8000
+name: secureid-core
+
+x-app-env: &app-env
+  APP_ENV: lab
+  SECRETS_DIR: /run/secureid
+  ADMIN_SECRETS_DIR: /run/secureid-admin
+  DB_HOST: db
+  REDIS_HOST: redis
+  ENABLE_DOCS: ${ENABLE_DOCS:-true}
+  COOKIE_SECURE: ${COOKIE_SECURE:-false}
+  PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-http://localhost:8000}
+  ABAC_TIMEZONE: ${ABAC_TIMEZONE:-America/Panama}
+  ABAC_WORK_START: ${ABAC_WORK_START:-07:00}
+  ABAC_WORK_END: ${ABAC_WORK_END:-18:00}
+  ABAC_WORK_DAYS: ${ABAC_WORK_DAYS:-mon,tue,wed,thu,fri,sat,sun}
+  ADMIN_ALLOWED_NETWORKS: ${ADMIN_ALLOWED_NETWORKS:-127.0.0.1/32,::1/128,172.16.0.0/12}
+  TRUSTED_PROXIES: ${TRUSTED_PROXIES:-}
+  REQUIRE_MFA_FOR_PRIVILEGED: ${REQUIRE_MFA_FOR_PRIVILEGED:-true}
+  MAIL_BACKEND: smtp
+  SMTP_HOST: mailpit
+  SMTP_PORT: "1025"
+  # Overrides opcionales (vacío ⇒ se usan los secretos generados por `init`)
+  JWT_PRIVATE_KEY: ${JWT_PRIVATE_KEY:-}
+  JWT_PUBLIC_KEY: ${JWT_PUBLIC_KEY:-}
+  MFA_ENCRYPTION_KEY: ${MFA_ENCRYPTION_KEY:-}
+
+x-hardening: &hardening
+  security_opt: ["no-new-privileges:true"]
+  cap_drop: [ALL]
+
+services:
+  init:
+    build: { context: ., target: runtime }
+    image: secureid-core:1.0.0
+    entrypoint: ["python", "/srv/scripts/generate_secrets.py"]
+    command: ["/run/secureid", "--admin-dir", "/run/secureid-admin", "--chown"]
+    user: "0:0"
+    network_mode: none
+    cap_drop: [ALL]
+    cap_add: [CHOWN, FOWNER, DAC_OVERRIDE]
+    security_opt: ["no-new-privileges:true"]
+    volumes:
+      - secrets:/run/secureid
+      - secrets-admin:/run/secureid-admin
+    restart: "no"
+
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD_FILE: /run/secureid-admin/db_superuser_password
+      POSTGRES_INITDB_ARGS: "--auth-host=scram-sha-256"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - secrets:/run/secureid:ro
+      - secrets-admin:/run/secureid-admin:ro
+      - ./docker/postgres/10-roles.sh:/docker-entrypoint-initdb.d/10-roles.sh:ro
+      - ./docker/postgres/roles.sql:/opt/secureid/roles.sql:ro
+    depends_on:
+      init: { condition: service_completed_successfully }
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d secureid -h 127.0.0.1"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    networks: [backend]
+    restart: unless-stopped
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 512m
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "/run/secureid/redis.conf"]
+    volumes:
+      - redisdata:/data
+      - secrets:/run/secureid:ro
+    depends_on:
+      init: { condition: service_completed_successfully }
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli --no-auth-warning -a \"$$(cat /run/secureid/redis_password)\" ping | grep -q PONG"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    networks: [backend]
+    restart: unless-stopped
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 256m
+
+  mailpit:
+    image: axllent/mailpit:v1.21
+    ports:
+      - "127.0.0.1:8025:8025"   # UI del buzón solo en el host (no expuesta a la LAN)
+    networks: [backend, frontend]
+    restart: unless-stopped
+    <<: *hardening
+    mem_limit: 128m
+
+  migrate:
+    image: secureid-core:1.0.0
+    command: ["migrate"]
+    environment:
+      <<: *app-env
+      SEED_DEMO_DATA: ${SEED_DEMO_DATA:-true}
+    volumes:
+      - secrets:/run/secureid:ro
+      - secrets-admin:/run/secureid-admin
+    depends_on:
+      init: { condition: service_completed_successfully }
+      db: { condition: service_healthy }
+    networks: [backend]
+    restart: "no"
+    <<: *hardening
+
+  app:
+    image: secureid-core:1.0.0
+    command: ["serve"]
+    environment: *app-env
+    ports:
+      - "${APP_PORT:-8000}:8000"
+    volumes:
+      - secrets:/run/secureid:ro         # NO monta secrets-admin (superusuario/owner)
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+      redis: { condition: service_healthy }
+      mailpit: { condition: service_started }
+    networks: [frontend, backend]
+    read_only: true
+    tmpfs: ["/tmp:size=16m,mode=1777"]
+    restart: unless-stopped
+    <<: *hardening
+    mem_limit: 512m
+
+  tests:
+    profiles: ["test"]
+    build: { context: ., target: test }
+    image: secureid-core:1.0.0-test
+    command: ["test"]
+    user: "0:0"
+    environment:
+      <<: *app-env
+      MAIL_BACKEND: memory
+    volumes:
+      - secrets:/run/secureid:ro
+      - secrets-admin:/run/secureid-admin:ro
+    depends_on:
+      db: { condition: service_healthy }
+      redis: { condition: service_healthy }
+    networks: [backend]
+    restart: "no"
+
+networks:
+  frontend: {}
+  backend:
+    internal: true   # db/redis sin salida a Internet ni exposición al host
+
+volumes:
+  pgdata: {}
+  redisdata: {}
+  secrets: {}
+  secrets-admin: {}

@@ -1,0 +1,170 @@
+"""Centralised, environment-driven configuration.
+
+No secret has a default value: the application refuses to start if a required
+secret is missing. Values may come from environment variables (preferred, as the
+assignment requires) or from ``*_FILE`` variables pointing to Docker secrets.
+"""
+from __future__ import annotations
+
+import ipaddress
+import os
+from functools import lru_cache
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from pydantic import Field, field_validator, model_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+_FILE_BACKED = (
+    "JWT_PRIVATE_KEY",
+    "JWT_PUBLIC_KEY",
+    "MFA_ENCRYPTION_KEY",
+    "DATABASE_URL",
+    "REDIS_URL",
+)
+
+
+def _load_file_backed_env() -> None:
+    """Support FOO_FILE=/path convention without overriding explicit FOO."""
+    for name in _FILE_BACKED:
+        path = os.environ.get(f"{name}_FILE")
+        if path and not os.environ.get(name):
+            with open(path, encoding="utf-8") as fh:
+                os.environ[name] = fh.read().strip()
+
+
+_DAY_NAMES = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_file=None, extra="ignore", case_sensitive=True)
+
+    APP_ENV: str = "production"
+    APP_NAME: str = "SecureID Core"
+    ENABLE_DOCS: bool = True
+    LOG_LEVEL: str = "INFO"
+
+    # --- Secrets (required, no defaults) ---
+    DATABASE_URL: str = Field(min_length=1)
+    REDIS_URL: str = Field(min_length=1)
+    JWT_PRIVATE_KEY: str = Field(min_length=1)
+    JWT_PUBLIC_KEY: str = Field(min_length=1)
+    MFA_ENCRYPTION_KEY: str = Field(min_length=1)  # base64url, 32 bytes
+
+    # --- JWT ---
+    JWT_ISSUER: str = "secureid-core"
+    JWT_AUDIENCE: str = "secureid-api"
+    ACCESS_TOKEN_TTL_SECONDS: int = 15 * 60
+    REFRESH_TOKEN_TTL_SECONDS: int = 7 * 24 * 3600
+    MFA_CHALLENGE_TTL_SECONDS: int = 5 * 60
+    JWT_LEEWAY_SECONDS: int = 0
+
+    # --- Cookies ---
+    COOKIE_SECURE: bool = True
+    COOKIE_SAMESITE: str = "strict"
+    REFRESH_COOKIE_NAME: str = "secureid_refresh"
+    REFRESH_COOKIE_PATH: str = "/api/v1/auth"
+
+    # --- Brute force ---
+    RATE_LIMIT_MAX: int = 5
+    RATE_LIMIT_WINDOW_SECONDS: int = 60
+    REGISTER_RATE_LIMIT_MAX: int = 10
+    LOCKOUT_THRESHOLD: int = 5
+    LOCKOUT_SECONDS: int = 15 * 60
+
+    # --- Password reset ---
+    RESET_TOKEN_TTL_SECONDS: int = 15 * 60
+    PUBLIC_BASE_URL: str = "http://localhost:8000"
+    MAIL_BACKEND: str = "smtp"  # smtp | memory
+    SMTP_HOST: str = "mailpit"
+    SMTP_PORT: int = 1025
+    MAIL_FROM: str = "no-reply@secureid.lab"
+
+    # --- ABAC-01 working hours ---
+    ABAC_TIMEZONE: str = "America/Panama"
+    ABAC_WORK_START: str = "07:00"
+    ABAC_WORK_END: str = "18:00"
+    ABAC_WORK_DAYS: str = "mon,tue,wed,thu,fri,sat,sun"
+
+    # --- ABAC-02 source IP ---
+    ADMIN_ALLOWED_NETWORKS: str = "127.0.0.1/32,::1/128,172.16.0.0/12"
+    TRUSTED_PROXIES: str = ""
+
+    # --- MFA-01 ---
+    REQUIRE_MFA_FOR_PRIVILEGED: bool = True
+    TOTP_ISSUER: str = "SecureID Core"
+
+    @field_validator("ABAC_TIMEZONE")
+    @classmethod
+    def _tz(cls, v: str) -> str:
+        try:
+            ZoneInfo(v)
+        except (ZoneInfoNotFoundError, ValueError) as exc:
+            raise ValueError(f"Zona horaria inválida: {v}") from exc
+        return v
+
+    @field_validator("ABAC_WORK_START", "ABAC_WORK_END")
+    @classmethod
+    def _hhmm(cls, v: str) -> str:
+        h, m = v.split(":")
+        if not (0 <= int(h) <= 24 and 0 <= int(m) < 60):
+            raise ValueError("Formato HH:MM inválido")
+        return v
+
+    @field_validator("COOKIE_SAMESITE")
+    @classmethod
+    def _samesite(cls, v: str) -> str:
+        v = v.lower()
+        if v not in {"strict", "lax", "none"}:
+            raise ValueError("COOKIE_SAMESITE debe ser strict|lax|none")
+        return v
+
+    @model_validator(mode="after")
+    def _consistency(self) -> "Settings":
+        if self.COOKIE_SAMESITE == "none" and not self.COOKIE_SECURE:
+            raise ValueError("SameSite=None exige COOKIE_SECURE=true")
+        if "BEGIN" not in self.JWT_PRIVATE_KEY or "PRIVATE KEY" not in self.JWT_PRIVATE_KEY:
+            raise ValueError("JWT_PRIVATE_KEY debe ser una clave PEM")
+        # Parse networks eagerly so a typo fails at boot, not at request time.
+        _ = self.admin_networks, self.trusted_proxies, self.work_days
+        return self
+
+    # --- Derived helpers ---
+    @property
+    def tz(self) -> ZoneInfo:
+        return ZoneInfo(self.ABAC_TIMEZONE)
+
+    @property
+    def work_start_minutes(self) -> int:
+        h, m = self.ABAC_WORK_START.split(":")
+        return int(h) * 60 + int(m)
+
+    @property
+    def work_end_minutes(self) -> int:
+        h, m = self.ABAC_WORK_END.split(":")
+        return int(h) * 60 + int(m)
+
+    @property
+    def work_days(self) -> frozenset[int]:
+        days = {d.strip().lower() for d in self.ABAC_WORK_DAYS.split(",") if d.strip()}
+        unknown = days - set(_DAY_NAMES)
+        if unknown:
+            raise ValueError(f"Días inválidos en ABAC_WORK_DAYS: {unknown}")
+        return frozenset(_DAY_NAMES.index(d) for d in days)
+
+    @staticmethod
+    def _networks(raw: str) -> tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]:
+        return tuple(ipaddress.ip_network(n.strip(), strict=False) for n in raw.split(",") if n.strip())
+
+    @property
+    def admin_networks(self):
+        return self._networks(self.ADMIN_ALLOWED_NETWORKS)
+
+    @property
+    def trusted_proxies(self):
+        return self._networks(self.TRUSTED_PROXIES)
+
+
+@lru_cache
+def get_settings() -> Settings:
+    _load_file_backed_env()
+    return Settings()  # type: ignore[call-arg]

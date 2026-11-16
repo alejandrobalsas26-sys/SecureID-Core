@@ -1,0 +1,13 @@
+.env
+.env.*
+!.env.example
+secrets/
+*.pem
+*.key
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+venv/
+.devstack/
+*.egg-info/

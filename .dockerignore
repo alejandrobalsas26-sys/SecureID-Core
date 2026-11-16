@@ -1,0 +1,11 @@
+.git
+.devstack
+.venv
+venv
+**/__pycache__
+.pytest_cache
+.env
+.env.*
+secrets
+*.pem
+docs
