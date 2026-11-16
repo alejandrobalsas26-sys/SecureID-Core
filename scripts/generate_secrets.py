@@ -121,6 +121,8 @@ def main() -> int:
     ap.add_argument("out")
     ap.add_argument("--admin-dir")
     ap.add_argument("--tls-dir")
+    ap.add_argument("--app-writable", action="append", default=[],
+                    help="directory the app (uid 10001) must be able to write, e.g. the audit anchor volume")
     ap.add_argument("--chown", action="store_true")
     args = ap.parse_args()
     out = Path(args.out)
@@ -190,6 +192,10 @@ def main() -> int:
             os.chmod(path, mode)
         os.chown(out, 0, 0)
         os.chmod(out, 0o755)
+        for d in args.app_writable:
+            Path(d).mkdir(parents=True, exist_ok=True)
+            os.chown(d, APP_UID, APP_UID)
+            os.chmod(d, 0o700)
         # demo_credentials.txt is written later by the seed step (runs as APP_UID)
         os.chown(adm, 0, APP_UID)
         os.chmod(adm, 0o775)

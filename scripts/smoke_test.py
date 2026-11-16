@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """End-to-end smoke test against a DEPLOYED SecureID Core (stdlib only, no deps).
 
-  python3 scripts/smoke_test.py --base-url http://127.0.0.1:8000 \
+  python3 scripts/smoke_test.py --base-url https://localhost --cacert ca.crt \
       [--credentials demo_credentials.txt]
 
 Without --credentials it registers a throw-away employee and checks the public
@@ -17,6 +17,7 @@ import argparse
 import base64
 import json
 import secrets
+import ssl
 import sys
 import urllib.error
 import urllib.request
@@ -26,10 +27,14 @@ RESULTS: list[tuple[str, bool, str]] = []
 
 
 class Client:
+    cafile: str | None = None
+
     def __init__(self, base: str) -> None:
         self.base = base.rstrip("/")
         self.jar = CookieJar()
-        self.opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(self.jar))
+        ctx = ssl.create_default_context(cafile=Client.cafile) if Client.cafile else None
+        self.opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(self.jar),
+                                                  urllib.request.HTTPSHandler(context=ctx))
 
     def req(self, method: str, path: str, body=None, token: str | None = None, headers=None):
         data = json.dumps(body).encode() if body is not None else None
@@ -84,14 +89,16 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--base-url", default="http://127.0.0.1:8000")
     ap.add_argument("--credentials")
+    ap.add_argument("--cacert", help="CA del laboratorio para validar el certificado HTTPS")
     a = ap.parse_args()
+    Client.cafile = a.cacert
     c = Client(a.base_url)
 
     st, body, hdr = c.req("GET", "/health/live")
     check("health/live 200", st == 200)
     st, body, _ = c.req("GET", "/health/ready")
     check("health/ready: BD y Redis OK", st == 200 and all(body["checks"].values()), str(body))
-    check("cabeceras de seguridad", hdr.get("x-content-type-options") == "nosniff" and hdr.get("x-frame-options") == "DENY" and "server" not in hdr)
+    check("cabeceras de seguridad", hdr.get("x-content-type-options") == "nosniff" and hdr.get("x-frame-options") == "DENY" and "/" not in hdr.get("server", ""))
 
     email = f"smoke-{secrets.token_hex(4)}@secureid.lab"
     pw = "Smoke-" + secrets.token_urlsafe(12)
@@ -107,6 +114,8 @@ def main() -> int:
     tok = body["access_token"]
     cookie = hdr.get("set-cookie", "")
     check("refresh en cookie HttpOnly + SameSite", "HttpOnly" in cookie and "SameSite" in cookie, cookie[:80])
+    if a.base_url.startswith("https://"):
+        check("cookie con atributo Secure (HTTPS)", "Secure" in cookie, cookie[:120])
     st, body, _ = c.req("GET", "/api/v1/users/me", token=tok)
     check("GET /users/me", st == 200 and body["email"] == email)
     st, _, _ = c.req("POST", "/api/v1/auth/refresh")

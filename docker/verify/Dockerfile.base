@@ -1,0 +1,27 @@
+# OFFLINE VERIFICATION HARNESS ONLY — never used by the real deployment.
+# Stand-ins for public images when the build host cannot reach Docker Hub (see README in this folder).
+FROM secureid-verify/hostroot:latest AS base
+ENV PATH=/usr/lib/postgresql/16/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin LANG=C.UTF-8
+RUN mkdir -p /tmp /var/tmp /run /var/run /var/lib /var/log /home /root /data /var/cache/nginx \
+ && chmod 1777 /tmp /var/tmp
+
+FROM base AS python
+CMD ["python3"]
+
+FROM base AS postgres
+RUN groupmod -o -g 70 postgres && usermod -o -u 70 -g 70 postgres && mkdir -p /docker-entrypoint-initdb.d /var/run/postgresql
+COPY pg-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
+ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]
+CMD ["postgres"]
+
+FROM base AS redis
+RUN usermod -o -u 999 redis
+WORKDIR /data
+COPY redis-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
+ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]
+
+FROM base AS nginx
+CMD ["nginx", "-g", "daemon off;"]
+
+FROM base AS mailsink
+CMD ["sleep", "infinity"]

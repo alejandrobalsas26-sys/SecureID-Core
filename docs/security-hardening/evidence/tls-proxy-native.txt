@@ -1,0 +1,21 @@
+# Verificación TLS/proxy NATIVA (nginx 1.24 de Ubuntu + uvicorn + PostgreSQL/Redis reales), 2026-11-16T13:55:47Z
+# Config: docker/nginx/nginx.conf con upstream 127.0.0.1:8000, puertos 18080/18443, certificado emitido por scripts/generate_secrets.py
+# App: TRUSTED_PROXIES=127.0.0.1/32 (nginx), ADMIN_ALLOWED_NETWORKS=127.0.0.2/32 (host de gestión simulado), LAN simulada = 127.0.0.5
+
+openssl s_client -tls1 / -tls1_1  -> alert protocol version (rechazado por el servidor)
+openssl s_client -tls1_2 -> Protocol TLSv1.2, Verify return code 0
+openssl s_client -tls1_3 -> TLSv1.3, TLS_AES_256_GCM_SHA384, Verification OK
+curl http://.../api/v1/users/me -> 301 https://localhost/api/v1/users/me
+cabeceras: strict-transport-security: max-age=31536000; includeSubDomains | server: nginx (sin versión)
+
+login admin: 200 | Set-Cookie: HttpOnly; Max-Age=604800; Path=/api/v1/auth; SameSite=strict; Secure
+admin desde host de gestión 127.0.0.2: 200
+admin desde 'LAN' 127.0.0.5: 403
+  LAN + X-Forwarded-For: 127.0.0.2 -> 403
+  LAN + X-Forwarded-For: 127.0.0.2, 127.0.0.2 -> 403
+  LAN + X-Real-IP: 127.0.0.2 -> 403
+  LAN + Forwarded: for=127.0.0.2 -> 403
+  LAN + True-Client-IP: 127.0.0.2 -> 403
+  LAN + X-Client-IP: 127.0.0.2 -> 403
+refresh Origin evil: 403
+refresh Origin propio: 200

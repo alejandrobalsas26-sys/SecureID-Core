@@ -1,0 +1,17 @@
+# ⚠️  CONFIGURACIÓN DE DESARROLLO EN HTTP PLANO — NO USAR EN LA AUDITORÍA NI EN LA DEMO.
+# Solo cuando se necesita hablar con la app sin TLS (p. ej. depurar con una herramienta que no
+# acepta la CA del laboratorio). Publica la app ÚNICAMENTE en 127.0.0.1 de la VM.
+#
+#   docker compose -f compose.yaml -f compose.http-dev.yaml up -d --build
+#
+# Diferencias con el despliegue normal: cookie sin `Secure` (si no, el navegador no la envía por HTTP)
+# y origen público http://127.0.0.1:8000 para la verificación CSRF. Todo lo demás se mantiene.
+services:
+  app:
+    ports:
+      - "127.0.0.1:8000:8000"
+    networks:
+      frontend: {}       # necesario para publicar un puerto (edge/backend son internal)
+    environment:
+      COOKIE_SECURE: "false"
+      PUBLIC_BASE_URL: http://127.0.0.1:8000

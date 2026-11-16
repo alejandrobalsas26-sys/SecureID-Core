@@ -1,0 +1,4 @@
+# docker compose -p secureid-verify2 --profile test run --rm tests test  (BD aislada secureid_test dentro del despliegue)
+........................................................................ [ 92%]
+.........................                                                [100%]
+313 passed in 22.19s

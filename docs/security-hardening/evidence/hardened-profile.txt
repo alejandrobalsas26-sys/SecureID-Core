@@ -1,0 +1,11 @@
+# Transición lab → hardened sobre el MISMO despliegue (volúmenes conservados, sin borrar datos)
+# DEPLOYMENT_PROFILE=hardened ENABLE_DOCS=false SEED_DEMO_DATA=false docker compose -p secureid-verify2 up -d
+migrate-1  | [seed] perfil hardened: sin datos demo; 10 cuenta(s) demo desactivadas y sesiones revocadas
+app        | Up (healthy)
+GET  https://localhost/docs                      -> 404   (Swagger deshabilitado)
+POST https://localhost/api/v1/auth/login (demo)  -> 401   {"detail":"Credenciales inválidas"}
+GET  https://localhost/health/ready              -> 200   {"database":true,"redis":true,"audit_writer":true}
+demo_credentials.txt                             -> eliminado del volumen secrets-admin
+users @secureid.lab                              -> is_active = f (7 sembradas + 3 registradas por el smoke test)
+
+# Comprobación cruzada (compose.http-dev.yaml): app publicada SOLO en 127.0.0.1:8000, healthy; restaurado después.

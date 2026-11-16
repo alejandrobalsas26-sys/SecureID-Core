@@ -1,27 +1,39 @@
 # SecureID Core — despliegue reproducible (Ubuntu Server 22.04 LTS + Docker Engine + Compose v2)
 #
-#   docker compose up -d --build          ← único comando necesario
+#   docker compose up -d --build          ← único comando necesario  →  https://<ip-vm>/
 #
-# Primer arranque: `init` genera llaves/contraseñas en volúmenes → `db`/`redis` arrancan con ellas →
-# `migrate` aplica Alembic y crea cuentas demo → `app` queda healthy en http://<ip-vm>:8000
+# Primer arranque: `init` genera llaves, contraseñas y una PKI de laboratorio (CA propia + certificado
+# TLS del proxy) → `db`/`redis` arrancan con ellas → `migrate` aplica Alembic (y cuentas demo en perfil
+# lab) → `app` healthy → `proxy` (nginx TLS) publica 443/80. La app NO publica puertos.
+#
+# Topología (SEC-05):
+#   LAN ──443/80──► proxy [frontend 172.30.10.0/24] ──► [edge 172.30.20.0/24, internal] ──► app
+#                                                       app ──► [backend, internal] ──► db, redis, mailpit
+#   Tráfico desde la propia VM llega al proxy con origen = gateway del bridge frontend (172.30.10.1).
 name: secureid-core
 
 x-app-env: &app-env
-  APP_ENV: lab
+  DEPLOYMENT_PROFILE: ${DEPLOYMENT_PROFILE:-lab}
+  APP_ENV: ${DEPLOYMENT_PROFILE:-lab}
   SECRETS_DIR: /run/secureid
   ADMIN_SECRETS_DIR: /run/secureid-admin
   DB_HOST: db
   REDIS_HOST: redis
   ENABLE_DOCS: ${ENABLE_DOCS:-true}
-  COOKIE_SECURE: ${COOKIE_SECURE:-false}
-  PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-http://localhost:8000}
+  COOKIE_SECURE: ${COOKIE_SECURE:-true}
+  PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-https://localhost}
+  CSRF_TRUSTED_ORIGINS: ${CSRF_TRUSTED_ORIGINS:-}
   ABAC_TIMEZONE: ${ABAC_TIMEZONE:-America/Panama}
   ABAC_WORK_START: ${ABAC_WORK_START:-07:00}
   ABAC_WORK_END: ${ABAC_WORK_END:-18:00}
   ABAC_WORK_DAYS: ${ABAC_WORK_DAYS:-mon,tue,wed,thu,fri,sat,sun}
-  ADMIN_ALLOWED_NETWORKS: ${ADMIN_ALLOWED_NETWORKS:-127.0.0.1/32,::1/128,172.16.0.0/12}
-  TRUSTED_PROXIES: ${TRUSTED_PROXIES:-}
+  # Por defecto SOLO la propia VM (gateway del bridge frontend). Añada su red de gestión, p. ej. 192.168.50.0/24
+  ADMIN_ALLOWED_NETWORKS: ${ADMIN_ALLOWED_NETWORKS:-172.30.10.1/32}
+  # Única fuente confiable de X-Forwarded-For: la IP fija del proxy en la red edge
+  TRUSTED_PROXIES: 172.30.20.10/32
   REQUIRE_MFA_FOR_PRIVILEGED: ${REQUIRE_MFA_FOR_PRIVILEGED:-true}
+  AUDIT_ANCHOR_PATH: /var/lib/secureid/anchor/audit-anchors.jsonl
+  AUDIT_CHECKPOINT_EVERY: ${AUDIT_CHECKPOINT_EVERY:-10}
   MAIL_BACKEND: smtp
   SMTP_HOST: mailpit
   SMTP_PORT: "1025"
@@ -29,6 +41,7 @@ x-app-env: &app-env
   JWT_PRIVATE_KEY: ${JWT_PRIVATE_KEY:-}
   JWT_PUBLIC_KEY: ${JWT_PUBLIC_KEY:-}
   MFA_ENCRYPTION_KEY: ${MFA_ENCRYPTION_KEY:-}
+  AUDIT_SIGNING_KEY: ${AUDIT_SIGNING_KEY:-}
 
 x-hardening: &hardening
   security_opt: ["no-new-privileges:true"]
@@ -37,9 +50,12 @@ x-hardening: &hardening
 services:
   init:
     build: { context: ., target: runtime }
-    image: secureid-core:1.0.0
+    image: secureid-core:1.1.0
     entrypoint: ["python", "/srv/scripts/generate_secrets.py"]
-    command: ["/run/secureid", "--admin-dir", "/run/secureid-admin", "--chown"]
+    command: ["/run/secureid", "--admin-dir", "/run/secureid-admin", "--tls-dir", "/run/secureid-tls",
+              "--app-writable", "/var/lib/secureid/anchor", "--chown"]
+    environment:
+      TLS_SANS: ${TLS_SANS:-localhost,secureid.lab,127.0.0.1,::1}
     user: "0:0"
     network_mode: none
     cap_drop: [ALL]
@@ -48,6 +64,8 @@ services:
     volumes:
       - secrets:/run/secureid
       - secrets-admin:/run/secureid-admin
+      - tls:/run/secureid-tls
+      - audit-anchor:/var/lib/secureid/anchor
     restart: "no"
 
   db:
@@ -73,6 +91,7 @@ services:
     restart: unless-stopped
     security_opt: ["no-new-privileges:true"]
     mem_limit: 512m
+    pids_limit: 200
 
   redis:
     image: redis:7-alpine
@@ -91,18 +110,19 @@ services:
     restart: unless-stopped
     security_opt: ["no-new-privileges:true"]
     mem_limit: 256m
+    pids_limit: 100
 
   mailpit:
     image: axllent/mailpit:v1.21
     ports:
-      - "127.0.0.1:8025:8025"   # UI del buzón solo en el host (no expuesta a la LAN)
-    networks: [backend, frontend]
+      - "127.0.0.1:8025:8025"   # UI del buzón solo en la VM (no expuesta a la LAN)
+    networks: [backend, mailui]
     restart: unless-stopped
     <<: *hardening
     mem_limit: 128m
 
   migrate:
-    image: secureid-core:1.0.0   # construida por el servicio `init` (misma imagen)
+    image: secureid-core:1.1.0   # construida por el servicio `init` (misma imagen)
     pull_policy: never
     command: ["migrate"]
     environment:
@@ -119,34 +139,69 @@ services:
     <<: *hardening
 
   app:
-    image: secureid-core:1.0.0
+    image: secureid-core:1.1.0
     pull_policy: never
     command: ["serve"]
     environment: *app-env
-    ports:
-      - "${APP_PORT:-8000}:8000"
+    # Sin `ports`: solo alcanzable a través del proxy (red edge, internal).
     volumes:
-      - secrets:/run/secureid:ro         # NO monta secrets-admin (superusuario/owner)
+      - secrets:/run/secureid:ro         # NO monta secrets-admin (superusuario/owner/CA)
+      - audit-anchor:/var/lib/secureid/anchor   # ancla externa del audit log (la BD nunca la monta)
     depends_on:
       migrate: { condition: service_completed_successfully }
       redis: { condition: service_healthy }
       mailpit: { condition: service_started }
-    networks: [frontend, backend]
+    networks:
+      edge: { ipv4_address: 172.30.20.20 }
+      backend: {}
     read_only: true
     tmpfs: ["/tmp:size=16m,mode=1777"]
     restart: unless-stopped
     <<: *hardening
     mem_limit: 512m
+    pids_limit: 200
+
+  proxy:
+    image: nginx:1.27-alpine
+    ports:
+      - "${HTTPS_PORT:-443}:8443"
+      - "${HTTP_PORT:-80}:8080"
+    volumes:
+      - ./docker/nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - tls:/etc/nginx/tls:ro
+    depends_on:
+      app: { condition: service_healthy }
+    networks:
+      frontend: {}
+      edge: { ipv4_address: 172.30.20.10 }
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8080/nginx-health"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    read_only: true
+    tmpfs: ["/tmp:size=16m", "/var/cache/nginx:size=16m"]
+    restart: unless-stopped
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    cap_add: [CHOWN, SETUID, SETGID]   # el master (root) baja a `nginx`; puertos > 1024 ⇒ sin NET_BIND_SERVICE
+    mem_limit: 128m
+    pids_limit: 100
 
   tests:
     profiles: ["test"]
     build: { context: ., target: test }
-    image: secureid-core:1.0.0-test
+    image: secureid-core:1.1.0-test
     command: ["test"]
     user: "0:0"
     environment:
       <<: *app-env
       MAIL_BACKEND: memory
+      AUDIT_ANCHOR_PATH: /tmp/secureid-test-anchor/audit-anchors.jsonl
+      # El TestClient habla HTTP en proceso desde 127.0.0.1 (simula el host de gestión);
+      # el flag Secure se verifica aparte (test_csrf_cookies.py::test_secure_flag_set_when_tls).
+      ADMIN_ALLOWED_NETWORKS: 127.0.0.1/32,::1/128
+      COOKIE_SECURE: "false"
     volumes:
       - secrets:/run/secureid:ro
       - secrets-admin:/run/secureid-admin:ro
@@ -157,12 +212,20 @@ services:
     restart: "no"
 
 networks:
-  frontend: {}
+  frontend:
+    ipam: { config: [{ subnet: 172.30.10.0/24, gateway: 172.30.10.1 }] }
+  edge:
+    internal: true      # proxy ↔ app: sin salida y sin exposición directa
+    ipam: { config: [{ subnet: 172.30.20.0/24, gateway: 172.30.20.1 }] }
   backend:
-    internal: true   # db/redis sin salida a Internet ni exposición al host
+    internal: true      # app ↔ db/redis/mailpit: sin salida y sin exposición directa
+    ipam: { config: [{ subnet: 172.30.30.0/24, gateway: 172.30.30.1 }] }
+  mailui: {}
 
 volumes:
   pgdata: {}
   redisdata: {}
   secrets: {}
   secrets-admin: {}
+  tls: {}
+  audit-anchor: {}
