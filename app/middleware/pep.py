@@ -22,6 +22,7 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime
 
+from sqlalchemy.exc import SQLAlchemyError
 from starlette.concurrency import run_in_threadpool
 from starlette.routing import Route
 from starlette.types import Receive, Scope, Send
@@ -139,7 +140,12 @@ class PEPMiddleware:
             await self._unauthorized(send)
             return
 
-        subject, tva, active = await run_in_threadpool(_load_subject, claims.sub)
+        try:
+            subject, tva, active = await run_in_threadpool(_load_subject, claims.sub)
+        except SQLAlchemyError:  # DB unreachable: fail closed with an honest 503 (not a generic 500)
+            log.error("PEP could not load subject: database unavailable")
+            await send_json(send, 503, {"detail": "Servicio temporalmente no disponible"}, [(b"retry-after", b"5")])
+            return
         if subject is None or not active or tva is None or revoked_by_cutoff(claims, tva):
             reason = "unknown_subject" if subject is None else ("account_disabled" if not active else "token_revoked")
             await self._deny_audit(AuditEvent("auth.token_rejected", "denied", actor_id=claims.sub,

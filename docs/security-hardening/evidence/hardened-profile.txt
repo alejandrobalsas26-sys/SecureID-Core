@@ -9,3 +9,9 @@ demo_credentials.txt                             -> eliminado del volumen secret
 users @secureid.lab                              -> is_active = f (7 sembradas + 3 registradas por el smoke test)
 
 # Comprobación cruzada (compose.http-dev.yaml): app publicada SOLO en 127.0.0.1:8000, healthy; restaurado después.
+
+# Ensayo de la demo D14 (caída de la BD) — hallazgo durante la verificación y su corrección
+ANTES: docker compose stop db → GET /api/v1/users/me (token válido) → 500 {"detail":"Error interno"}
+DESPUÉS (commit con test_database_outage_is_503_not_500):
+  docker compose stop db  → HTTP/2 503 · retry-after: 5 · {"detail": "Servicio temporalmente no disponible"}
+  docker compose start db → 200

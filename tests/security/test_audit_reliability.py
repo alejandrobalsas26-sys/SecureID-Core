@@ -132,3 +132,17 @@ def test_sensitive_details_are_stripped_and_clipped(admin_engine):
         "api_key": "k", "note": "x" * 1000, "ok": 1}))
     ev = audit_events(admin_engine, "test.sanitize")[0]
     assert set(ev["details"]) == {"note", "ok"} and len(ev["details"]["note"]) == 256
+
+
+def test_database_outage_is_503_not_500(client, f, monkeypatch):
+    """Found during live demo rehearsal (D14): with the DB stopped the PEP answered a generic 500."""
+    from app.middleware import pep
+    emp = f.user()
+    tok = f.auth(emp)
+
+    def down(_):
+        raise OperationalError("SELECT", {}, Exception("could not connect to server"))
+    monkeypatch.setattr(pep, "_load_subject", down)
+    r = client.get("/api/v1/users/me", headers=tok)
+    assert r.status_code == 503 and r.headers["retry-after"] == "5"
+    assert "could not connect" not in r.text

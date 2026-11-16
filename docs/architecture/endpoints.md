@@ -9,8 +9,8 @@
 | POST | `/api/v1/auth/register` | `auth:register` | — | **PÚBLICO** | rate limit: register | Crea siempre rol employee |
 | POST | `/api/v1/auth/login` | `auth:login` | — | **PÚBLICO** | rate limit: login | 5/min por IP y por email; lockout |
 | POST | `/api/v1/auth/mfa/verify` | `auth:mfa_verify` | — | **PÚBLICO** | rate limit: mfa | Requiere mfa_token (JWT typ=mfa) |
-| POST | `/api/v1/auth/refresh` | `auth:refresh` | — | **PÚBLICO** | — | Requiere cookie refresh HttpOnly; rotación |
-| POST | `/api/v1/auth/logout` | `auth:logout` | — | **PÚBLICO** | — | Revoca la familia del refresh de la cookie |
+| POST | `/api/v1/auth/refresh` | `auth:refresh` | — | **PÚBLICO** | — | Cookie refresh HttpOnly; rotación; Origin verificado |
+| POST | `/api/v1/auth/logout` | `auth:logout` | — | **PÚBLICO** | — | Revoca la familia del refresh; Origin verificado |
 | POST | `/api/v1/auth/logout-all` | `auth:logout_all` | `session:revoke` | admin (self), manager (self), employee (self), auditor (self) | — | Todos los roles · revoca todas las sesiones propias |
 | POST | `/api/v1/auth/reset-password` | `auth:reset_request` | — | **PÚBLICO** | rate limit: reset | Siempre 202; 5/min por IP y por email |
 | POST | `/api/v1/auth/reset-password/confirm` | `auth:reset_confirm` | — | **PÚBLICO** | rate limit: reset | Token de un solo uso, 15 min |
@@ -33,6 +33,6 @@
 | POST | `/api/v1/admin/users/{user_id}/unlock` | `admin:users_unlock` | `user:unlock` | admin (any) | ABAC-02, MFA-01 | admin · ABAC-02 · MFA-01 |
 | POST | `/api/v1/admin/departments` | `admin:departments_create` | `department:create` | admin (any) | ABAC-01, ABAC-02, MFA-01 | admin · ABAC-01 · ABAC-02 · MFA-01 |
 | GET | `/api/v1/audit/events` | `audit:events` | `audit:read` | auditor (any) | ABAC-02, MFA-01 | auditor · ABAC-02 · MFA-01 · solo lectura |
-| GET | `/api/v1/audit/verify` | `audit:verify` | `audit:verify` | auditor (any) | ABAC-02, MFA-01 | auditor · verifica la integridad del hash-chain |
+| GET | `/api/v1/audit/verify` | `audit:verify` | `audit:verify` | auditor (any) | ABAC-02, MFA-01 | auditor · hash-chain + checkpoints Ed25519 + ancla externa |
 
 Cualquier ruta no listada aquí es rechazada por el PEP (deny-by-default) y la aplicación no arranca si existe una ruta sin política.

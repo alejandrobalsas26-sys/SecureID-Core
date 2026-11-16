@@ -26,16 +26,19 @@ docker compose down -v                 # estado limpio (borra volúmenes: datos 
 docker compose pull db redis mailpit   # precarga imágenes (evita depender de la red en vivo)
 docker compose build                   # precompila la imagen de la app
 ```
-Tener abiertos: terminal, Swagger (`http://<ip>:8000/docs`), Mailpit (`http://127.0.0.1:8025`), Burp con las pestañas de `burp-templates.md`, app TOTP en el teléfono.
+Tener abiertos: terminal, Swagger (`https://<ip>/docs`, CA del laboratorio importada en el navegador), Mailpit (`http://127.0.0.1:8025`), Burp con las pestañas de `burp-templates.md`, app TOTP en el teléfono.
 
 ## 3. Guion de demo (comandos y salida esperada)
 
 Variables de shell para el guion:
 ```bash
-B=http://127.0.0.1:8000
+B=https://localhost
 docker compose up -d --build
-docker compose ps               # init/migrate: Exited (0) · db/redis/app: healthy · mailpit: running
-curl -s $B/health/ready         # {"status":"ready","checks":{"database":true,"redis":true}}
+docker compose ps               # init/migrate: Exited (0) · db/redis/app/proxy: healthy · mailpit: running
+docker compose exec proxy cat /etc/nginx/tls/ca.crt > ca.crt && export CURL_CA_BUNDLE=$PWD/ca.crt
+curl -s $B/health/ready         # {"status":"ready","checks":{"database":true,"redis":true,"audit_writer":true}}
+curl -sI http://localhost/ | head -2   # 301 → https (no hay HTTP en claro)
+sudo python3 scripts/verify_deployment.py   # opcional en vivo: 30+ comprobaciones reales, incl. aislamiento de red
 docker compose run --rm --no-deps --entrypoint cat migrate /run/secureid-admin/demo_credentials.txt
 ```
 
@@ -49,10 +52,12 @@ docker compose run --rm --no-deps --entrypoint cat migrate /run/secureid-admin/d
 | D6 | SoD | Gerente aprueba su propio gasto | `403 … separación de funciones` |
 | D7 | Rate limit | 6 logins fallidos | 6º → `429` con `Retry-After` |
 | D8 | MFA-01 | Admin sin MFA → `/admin/users` | `403 … autenticación multifactor`; enrolar (`/mfa/enroll` → app TOTP → `/mfa/confirm`), re-login con código → `200` |
-| D9 | ABAC-02 | Mismo admin con MFA desde otro equipo de la LAN | `403 Acceso no permitido desde esta dirección IP` |
+| D9 | ABAC-02 | Mismo admin con MFA desde otro equipo de la LAN, con y sin `X-Forwarded-For: 172.30.10.1` | `403 Acceso no permitido desde esta dirección IP` en ambos casos |
 | D10 | ABAC-01 | Recrear `app` con una franja estrecha (bloque siguiente) y crear un gasto | `403 … fuera del horario laboral` (restaurar después) |
 | D11 | Auditor | Auditor con MFA → `GET /api/v1/audit/events?event_type=authz.idor_attempt` y `/audit/verify` | Lista los intentos de D3/D4; `{"valid": true}` |
 | D12 | Inmutabilidad | `docker compose exec db psql -U postgres -d secureid -c "DELETE FROM audit_log"` | `ERROR: audit_log es inmutable…` |
+| D13 | Truncado detectado | Como superusuario: `ALTER TABLE audit_log DISABLE TRIGGER USER; DELETE FROM audit_log WHERE id > (SELECT max(id)-12 FROM audit_log); ALTER TABLE audit_log ENABLE TRIGGER USER;` → auditor `GET /audit/verify` | `valid: false … (truncado)` gracias a checkpoints Ed25519 + ancla externa. **Destructivo: solo en un despliegue de demo** |
+| D14 | Fail-closed del audit | `docker compose stop db` → `GET /api/v1/users/me` con token válido → `docker compose start db` | `503` (nada se ejecuta sin rastro); tras `start`, vuelve a `200` |
 
 Para D10, forma reproducible:
 ```bash
@@ -66,10 +71,13 @@ docker compose up -d app                                            # vuelve a l
 |---|---|---|
 | `pull access denied` / sin red | Imágenes no precargadas | Haber ejecutado `docker compose pull` antes; si no, tethering |
 | `app` en `unhealthy` | `migrate` falló o BD no lista | `docker compose logs migrate app` → `docker compose up -d` de nuevo |
-| `port is already allocated` | Otro servicio en 8000 | `APP_PORT=8080 docker compose up -d` |
+| `port is already allocated` | Otro servicio en 443/80 | `HTTPS_PORT=8443 HTTP_PORT=8080 docker compose up -d` |
 | `429` inesperado en la demo | Ventana de rate limit consumida | Esperar 60 s o usar otra IP/cuenta; explicar que es el control funcionando |
 | `401` tras un rato | Access token de 15 min expiró | `POST /api/v1/auth/refresh` o nuevo login |
 | Código TOTP rechazado | Reuso del mismo código (anti-replay) o reloj desfasado | Esperar el siguiente código; `timedatectl` en la VM |
-| Admin/auditor `403 IP` desde el propio host | IP del bridge fuera de la lista | Verificar `ADMIN_ALLOWED_NETWORKS` (incluye `172.16.0.0/12`) |
+| Admin/auditor `403 IP` | Origen fuera de `ADMIN_ALLOWED_NETWORKS` | Desde la VM funciona por defecto (`172.30.10.1/32`); para una laptop añada su IP `/32` en `.env` y `docker compose up -d app` |
+| `curl: (60) SSL certificate problem` | CA del laboratorio no confiada | `--cacert ca.crt` o instalar la CA (`docs/security-hardening/01-tls-network.md`) |
+| Navegador: `refresh` → 403 "Origen no permitido" | `PUBLIC_BASE_URL` no coincide con la URL usada | `PUBLIC_BASE_URL=https://<ip-vm>` en `.env` y recrear `app` |
+| `503 … (auditoría)` | El escritor del audit no puede persistir (fail-closed) | `docker compose logs app \| grep audit_write_failed`; revisar `db` |
 | Gasto `403 horario` fuera de clase | ABAC-01 activo | Mostrarlo como demo; o `ABAC_WORK_START=00:00 ABAC_WORK_END=23:59` explícito |
 | Necesito estado limpio | — | `docker compose down -v && docker compose up -d --build` (regenera secretos y credenciales) |

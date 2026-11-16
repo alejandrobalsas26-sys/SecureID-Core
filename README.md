@@ -41,20 +41,24 @@ git clone <repo> secureid-core && cd secureid-core
 docker compose up -d --build
 ```
 
-No hace falta `.env`: en el primer arranque el servicio `init` genera la clave RSA-3072 del JWT, la clave AES-256 de MFA y
-contraseñas aleatorias de PostgreSQL/Redis en volúmenes Docker; el entrypoint las exporta como **variables de entorno** de la app.
+Antes del primer arranque conviene fijar la IP de la VM en el certificado y como origen público
+(`TLS_SANS=…,<ip-vm>` y `PUBLIC_BASE_URL=https://<ip-vm>` en `.env`, ver `docs/security-hardening/01-tls-network.md`).
+Sin `.env` también funciona (certificado para `localhost`). En el primer arranque el servicio `init` genera la clave RSA-3072 del JWT, la clave AES-256 de MFA y
+contraseñas aleatorias de PostgreSQL/Redis, la clave Ed25519 de los checkpoints del audit y una **CA de laboratorio + certificado TLS**
+en volúmenes Docker; el entrypoint las exporta como **variables de entorno** de la app. Solo el proxy nginx publica puertos (443/80).
 Para personalizar (puerto, red permitida, horario ABAC…) copie `.env.example` a `.env`.
 
 ```bash
 docker compose ps                                  # init/migrate: exited (0); db, redis, app: healthy
-curl -s http://127.0.0.1:8000/health/ready         # {"status":"ready","checks":{"database":true,"redis":true}}
+docker compose exec proxy cat /etc/nginx/tls/ca.crt > secureid-lab-ca.crt   # CA del laboratorio (ver docs/security-hardening/01-tls-network.md)
+curl -s --cacert secureid-lab-ca.crt https://localhost/health/ready   # {"status":"ready","checks":{...: true}}
 # Credenciales SINTÉTICAS generadas al primer arranque (una por rol + empleados extra):
 docker compose run --rm --no-deps --entrypoint cat migrate /run/secureid-admin/demo_credentials.txt
 ```
 
 | URL | Uso |
 |---|---|
-| `http://<IP-VM>:8000/docs` | Swagger UI (OpenAPI) |
+| `https://<IP-VM>/docs` | Swagger UI (OpenAPI). HTTP (puerto 80) redirige a HTTPS |
 | `http://127.0.0.1:8025` | Mailpit: buzón donde llegan los correos de restablecimiento (solo desde la VM) |
 
 Reinicio limpio (borra datos **y** secretos): `docker compose down -v && docker compose up -d --build`.
@@ -62,7 +66,7 @@ Reinicio limpio (borra datos **y** secretos): `docker compose down -v && docker 
 ## 3. Uso rápido
 
 ```bash
-B=http://127.0.0.1:8000
+B=https://localhost; export CURL_CA_BUNDLE=$PWD/secureid-lab-ca.crt
 TOKEN=$(curl -s $B/api/v1/auth/login -H 'Content-Type: application/json' \
   -d '{"email":"ana.finanzas@secureid.lab","password":"<de demo_credentials.txt>"}' | python3 -c 'import sys,json;print(json.load(sys.stdin)["access_token"])')
 curl -s $B/api/v1/users/me -H "Authorization: Bearer $TOKEN"
@@ -73,18 +77,21 @@ curl -s -X POST $B/api/v1/expenses -H "Authorization: Bearer $TOKEN" -H 'Content
 Cuentas `admin` y `auditor`: la regla **MFA-01** exige MFA para sus acciones. Flujo: login → `POST /api/v1/auth/mfa/enroll`
 (escanear `otpauth_uri` con una app TOTP) → `POST /api/v1/auth/mfa/confirm {"code": "..."}` → login de nuevo →
 `POST /api/v1/auth/mfa/verify {"mfa_token": "...", "code": "..."}`.
-Además, por **ABAC-02** solo funcionan desde las redes de `ADMIN_ALLOWED_NETWORKS` (por defecto, la propia VM).
+Además, por **ABAC-02** solo funcionan desde las redes de `ADMIN_ALLOWED_NETWORKS` (por defecto, solo la propia VM;
+añada la IP de su estación de gestión, p. ej. `ADMIN_ALLOWED_NETWORKS=172.30.10.1/32,192.168.50.23/32`).
 
 ## 4. Pruebas
 
 ```bash
 # Suite completa dentro de contenedores (BD aislada `secureid_test`; no toca los datos del despliegue)
-docker compose --profile test run --rm tests
+docker compose --profile test run --rm tests            # argumentos extra: … run --rm tests test -k audit
 
-# Smoke test E2E contra el despliegue (solo librería estándar de Python)
-python3 scripts/smoke_test.py --base-url http://127.0.0.1:8000
-docker compose run --rm --no-deps --entrypoint cat migrate /run/secureid-admin/demo_credentials.txt > /tmp/demo.txt
-python3 scripts/smoke_test.py --base-url http://127.0.0.1:8000 --credentials /tmp/demo.txt && rm /tmp/demo.txt
+# Verificación integral del despliegue en marcha (servicios, TLS, aislamiento de red, hardening, smoke E2E)
+sudo python3 scripts/verify_deployment.py                     # root: añade la sonda de "host LAN" con netns
+sudo python3 scripts/verify_deployment.py --privileged-checks # además MFA admin/auditor + integridad del audit (modifica estado)
+
+# Solo smoke test E2E (librería estándar de Python)
+python3 scripts/smoke_test.py --base-url https://localhost --cacert secureid-lab-ca.crt
 ```
 
 Desarrollo sin Docker (PostgreSQL 16 y Redis 7 instalados localmente):
@@ -128,5 +135,13 @@ docs/           fases 1–4
 - **FastAPI fijado en 0.136.x**: desde 0.137 las rutas incluidas se registran de forma perezosa (`_IncludedRouter`) y el PEP
   ya no podría resolverlas antes del router; el arranque fallaría de forma segura (fail-fast) si alguien actualiza sin adaptar el PEP.
 
-## 7. Limitaciones conocidas
-Ver `PROGRESS.md` §Problemas conocidos (TLS en laboratorio, truncado de cola del log, validación de contenedores pendiente en la VM).
+## 7. Perfiles de despliegue
+| Perfil | Uso | Cómo |
+|---|---|---|
+| `lab` (defecto) | Evaluación y demo: cuentas sintéticas, Swagger | `docker compose up -d --build` |
+| `hardened` | Despliegue endurecido: sin cuentas demo (se desactivan si existían), sin Swagger, validaciones estrictas | `DEPLOYMENT_PROFILE=hardened ENABLE_DOCS=false SEED_DEMO_DATA=false PUBLIC_BASE_URL=https://<host> docker compose up -d` |
+| HTTP dev | Depuración local sin TLS, solo 127.0.0.1:8000 | `docker compose -f compose.yaml -f compose.http-dev.yaml up -d` |
+
+## 8. Seguridad: hardening y riesgos residuales
+Informe completo: [`docs/security-hardening/README.md`](docs/security-hardening/README.md) (línea base, hallazgos, correcciones,
+evidencias reales y riesgos residuales).

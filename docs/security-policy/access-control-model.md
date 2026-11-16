@@ -89,10 +89,10 @@ Sea `env = ⟨now_utc, client_ip, amr⟩` el contexto de la petición, calculado
 | Campo | Valor |
 |---|---|
 | Condición | `client_ip ∈ ADMIN_ALLOWED_NETWORKS` (lista CIDR, IPv4/IPv6) |
-| Valor por defecto | `127.0.0.1/32,::1/128,172.16.0.0/12` (host local y su puente Docker). La LAN del laboratorio queda fuera |
+| Valor por defecto | App: `127.0.0.1/32,::1/128`. Compose: `172.30.10.1/32` (gateway del bridge `frontend` = la propia VM). Se rechazan al arrancar prefijos > /24 (IPv4) o > /64 (IPv6) salvo `ALLOW_BROAD_ADMIN_NETWORKS=true`. La LAN queda fuera salvo que se añada la red de gestión |
 | Recurso afectado | `user`, `department` (creación), `audit` |
 | Acción restringida | Todas las acciones administrativas y de auditoría (§3) |
-| Determinación de `client_ip` | Dirección del peer TCP. `X-Forwarded-For` solo se considera si el peer ∈ `TRUSTED_PROXIES` (vacío por defecto ⇒ se ignora siempre). Con proxy confiable se toma la IP más a la derecha que no sea proxy confiable |
+| Determinación de `client_ip` | Dirección del peer TCP. `X-Forwarded-For` solo se considera si el peer ∈ `TRUSTED_PROXIES` (en compose: únicamente la IP fija del nginx, `172.30.20.10/32`). nginx **sobrescribe** XFF con la IP real del cliente, por lo que la cadena del cliente nunca llega a la app |
 | Fallo | 403 + `authz.denied`, `rule=ABAC-02` |
 
 ### MFA-01 — MFA obligatorio para acciones privilegiadas (regla adicional)
