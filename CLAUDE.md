@@ -18,6 +18,8 @@ Si este archivo contradice el enunciado, manda el enunciado.
 | MFA | TOTP RFC 6238 (`pyotp`), secreto cifrado AES-256-GCM (`cryptography`) | Requisito |
 | Tokens | PyJWT RS256, access 15 min, refresh 7 d en cookie HttpOnly | Requisito |
 | Correo reset | SMTP → Mailpit (lab) | Evita imprimir tokens en logs |
+| Borde | nginx 1.27 (TLS 1.2/1.3, HSTS, XFF sobrescrito) | Único servicio publicado; CA de laboratorio generada por `init` |
+| Audit tamper-evidence | Ed25519 (`cryptography`) | Checkpoints firmados + ancla JSONL fuera de la BD |
 
 ## Decisiones de arquitectura (ADR resumido)
 1. **PEP = middleware ASGI puro** (`app/middleware/pep.py`). Resuelve la ruta con `route.matches(scope)`
@@ -43,6 +45,18 @@ Si este archivo contradice el enunciado, manda el enunciado.
 9. **Tests destructivos aislados**: truncan tablas, por eso corren sobre `secureid_test` (creada por
    `scripts/prepare_test_db.py`). `tests/conftest.py` aborta si `DATABASE_URL` no termina en `_test`.
 10. **Reloj inyectable** (`app/core/clock.py`): los tests congelan la hora para que ABAC-01 sea determinista.
+11. **Audit fail-closed** (SEC-02): `record()` lanza `AuditWriteError`. Los éxitos se auditan con `meta.audit()` **antes**
+    del `commit`. Las denegaciones, fallos y revocaciones usan `meta.audit_best_effort()`. El PEP no ejecuta un endpoint
+    si no puede escribir `authz.allowed`, salvo las rutas `audit_fail_open` (revocaciones).
+12. **Checkpoints del audit** (SEC-03): cada `AUDIT_CHECKPOINT_EVERY` eventos, firma Ed25519 → `audit_checkpoints` +
+    `AUDIT_ANCHOR_PATH` (volumen `audit-anchor`, solo app). `verify_integrity()` es la verificación completa.
+13. **IDOR sin canal lateral** (SEC-04): `explain_miss()` hace siempre 1 consulta de clasificación + 1 evento. No añadir
+    consultas que solo se ejecuten cuando el objeto existe.
+14. **Red** (SEC-05): solo el proxy publica puertos; `edge`/`backend` son `internal`. `TRUSTED_PROXIES` = IP fija del
+    proxy. La allowlist de gestión rechaza prefijos > /24 al arrancar.
+15. **CSRF** (SEC-06): las rutas con `cookie_auth=True` del registro exigen un `Origin` confiable.
+16. **Perfiles**: `DEPLOYMENT_PROFILE=lab|hardened`. `hardened` desactiva las cuentas demo (`@secureid.lab`) y exige TLS
+    y docs desactivadas.
 
 ## Convenciones
 - Código, identificadores y nombres de archivo en inglés; documentación y mensajes al usuario en español.
@@ -54,9 +68,12 @@ Si este archivo contradice el enunciado, manda el enunciado.
 
 ## Comandos
 ```bash
-# Despliegue (VM Ubuntu 22.04)
+# Despliegue (VM Ubuntu 22.04) → https://<ip-vm>
 docker compose up -d --build
-docker compose --profile test run --rm tests                     # suite completa en contenedor
+docker compose exec proxy cat /etc/nginx/tls/ca.crt > secureid-lab-ca.crt
+sudo python3 scripts/verify_deployment.py [--privileged-checks]   # verificación real (TLS, red, hardening, smoke)
+docker compose --profile test run --rm tests                     # suite completa en contenedor (args: … tests test -k x)
+docker compose -f compose.yaml -f compose.http-dev.yaml up -d    # SOLO desarrollo: HTTP en 127.0.0.1:8000
 
 docker compose run --rm --no-deps --entrypoint cat migrate /run/secureid-admin/demo_credentials.txt
 
@@ -64,7 +81,7 @@ docker compose run --rm --no-deps --entrypoint cat migrate /run/secureid-admin/d
 ./scripts/dev_stack.sh up        # levanta PG/Redis locales (.devstack/), genera secretos, migra
 ./scripts/dev_stack.sh test      # mismo flujo que el contenedor de tests (BD secureid_test)
 ./scripts/dev_stack.sh serve     # uvicorn 127.0.0.1:8000
-python scripts/smoke_test.py --base-url http://127.0.0.1:8000
+python scripts/smoke_test.py --base-url https://localhost --cacert secureid-lab-ca.crt
 python scripts/gen_endpoint_docs.py > docs/architecture/endpoints.md
 ```
 
@@ -76,7 +93,11 @@ Markdown + Mermaid en `docs/`. Español. No afirmar cumplimiento sin evidencia (
 `PERMISSIONS`, `ACTION_RULES` en `model.py` + fila en `EXPECTED` de `tests/unit/test_pdp.py`.
 4. Predicado de alcance en el servicio. 5. `python scripts/gen_endpoint_docs.py > docs/architecture/endpoints.md`.
 
+## Seguridad
+Informe de hardening, evidencias y riesgos residuales: `docs/security-hardening/README.md`.
+Toda corrección de seguridad necesita un test de regresión y su evidencia en `docs/security-hardening/evidence/`.
+
 ## Limitaciones conocidas
-- En el entorno donde se construyó (sandbox) Docker Hub está bloqueado: la validación `docker compose up`
-  desde cero debe hacerse en la VM Ubuntu. Ver `PROGRESS.md`.
+- En el entorno de construcción Docker Hub está bloqueado. El despliegue se verificó con sustitutos locales de las
+  imágenes públicas (`docker/verify/`); falta repetir `verify_deployment.py` con las imágenes oficiales en la VM.
 - Fase 3 y 4 dependen del equipo auditor contrario: solo hay metodología y plantillas, no hallazgos.

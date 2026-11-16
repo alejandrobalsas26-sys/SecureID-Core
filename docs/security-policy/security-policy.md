@@ -1,7 +1,7 @@
 # Política de seguridad de SecureID Core
 
 **Fase 1 — Entregable: documento formal de política de seguridad.**
-Versión 1.0 · Ámbito: API SecureID Core y su despliegue Docker Compose · Propietario: equipo SecureID.
+Versión 1.1 (hardening 2026-11-16) · Ámbito: API SecureID Core y su despliegue Docker Compose · Propietario: equipo SecureID.
 
 ## 1. Principios
 
@@ -40,8 +40,9 @@ stateDiagram-v2
 - Endpoint público `POST /api/v1/auth/register`. Campos permitidos: `email`, `full_name`, `password` (`extra=forbid`).
 - Rol asignado: `employee`. Departamento: ninguno hasta que un admin lo asigne.
 - Contraseña: 12–128 caracteres, distinta del email, fuera de la lista de contraseñas comunes.
-- Respuesta ante email duplicado: `409` genérico. *Trade-off documentado:* permite enumerar emails en el
-  registro; se mitiga con rate limiting global por IP. Login y reset **no** enumeran.
+- Respuesta **uniforme**: siempre `202` con el mismo cuerpo, exista o no el email. Argon2 se calcula en ambos
+  casos y ambos envían un correo en segundo plano ("Cuenta creada" / "Intento de registro" al dueño real).
+  Login, reset y registro **no** enumeran.
 - Almacenamiento: Argon2id (m=65536 KiB, t=3, p=2, salt aleatoria de 16 B por hash). Rehash automático si cambian parámetros.
 
 ### 2.2 Autenticación y MFA
@@ -63,7 +64,10 @@ stateDiagram-v2
 - **Rotación**: cada `/auth/refresh` marca el refresh como usado y emite uno nuevo de la misma familia.
 - **Detección de reuso**: presentar un refresh ya usado revoca toda la familia y registra `auth.refresh_reuse_detected`.
 - **Fijación de sesión**: no existe identificador de sesión pre-autenticación; cada login crea una familia nueva.
-- `Secure` de la cookie se controla con `COOKIE_SECURE` (true en producción con TLS; el lab HTTP plano lo pone en false y está documentado).
+- `Secure` activo por defecto: todo el tráfico pasa por el proxy TLS. Solo `compose.http-dev.yaml` (127.0.0.1) lo desactiva.
+- **CSRF**: `/auth/refresh` y `/auth/logout` (autenticados por cookie) exigen `Origin` ∈ {`PUBLIC_BASE_URL`, `CSRF_TRUSTED_ORIGINS`}
+  y rechazan `Sec-Fetch-Site: cross-site`. Los endpoints con Bearer no tienen superficie CSRF.
+- Dos refresh concurrentes con el mismo token: gana uno y la familia se revoca (detección estricta de reuso).
 
 ### 2.4 Restablecimiento de contraseña
 1. `POST /auth/reset-password {email}` → siempre `202` con el mismo cuerpo (no enumera).
@@ -96,7 +100,10 @@ stateDiagram-v2
   `authz.idor_attempt`, `admin.user_updated`, `admin.sessions_revoked`, `expense.*`, `auth.rate_limited`.
 - Campos: momento, tipo, resultado, actor (id, email, rol), IP, método, ruta, acción, recurso, motivo/regla, request-id.
 - Prohibido registrar: contraseñas, tokens, secretos o códigos TOTP, hashes, cabecera `Authorization`, cookies.
-- Inmutabilidad: GRANT `INSERT, SELECT` + trigger `BEFORE UPDATE OR DELETE OR TRUNCATE` + hash-chain verificable (`/audit/verify`).
+- Inmutabilidad: GRANT `INSERT, SELECT` + trigger `BEFORE UPDATE OR DELETE OR TRUNCATE` + hash-chain + **checkpoints Ed25519**
+  + **ancla externa** (`docs/security-hardening/03-audit-checkpoints.md`), todo verificable en `/audit/verify`.
+- **Fiabilidad (fail-closed)**: ninguna acción permitida ni éxito de seguridad se confirma sin su evento (503 si el log no
+  está disponible). Denegaciones y revocaciones nunca se bloquean; su pérdida se reporta (`docs/security-hardening/02-audit-reliability.md`).
 - Retención: indefinida en el laboratorio. Solo `auditor` consulta.
 
 ## 4. Gestión de secretos
@@ -113,7 +120,8 @@ stateDiagram-v2
 ## 6. Excepciones y supuestos documentados
 | ID | Supuesto | Motivo |
 |---|---|---|
-| SUP-01 | TLS lo terminaría un reverse proxy en producción; el lab usa HTTP | El enunciado no exige TLS; `COOKIE_SECURE` configurable |
+| SUP-01 | TLS con CA propia del laboratorio (nginx). Los clientes deben confiar explícitamente en la CA | Procedimiento en `01-tls-network.md`; en producción, CA pública |
 | SUP-02 | ABAC-01 aplica todos los días por defecto | El enunciado solo fija 7:00–18:00; días configurables |
 | SUP-03 | Mailpit simula el canal de correo | No hay servidor SMTP en el laboratorio |
-| SUP-04 | El registro público permite enumerar emails (409) | Trade-off de usabilidad; mitigado con rate limit |
+| SUP-04 | (Retirado) El registro ya no enumera emails: respuesta uniforme 202 | Hardening HV-04 |
+| SUP-05 | Perfil `lab` siembra cuentas sintéticas; perfil `hardened` las desactiva y exige TLS, sin Swagger | `DEPLOYMENT_PROFILE` |

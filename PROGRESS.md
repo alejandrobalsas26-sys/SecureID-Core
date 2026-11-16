@@ -1,76 +1,66 @@
 # PROGRESS.md — Estado de SecureID Core
 
-**Última actualización:** 2026-11-16 · **Sesión:** 1
+**Última actualización:** 2026-11-16 · **Sesión:** 2 (hardening de seguridad)
 
 ## Resumen
 | Fase | Peso | Estado |
 |---|---|---|
-| 1 · Modelado de amenazas y política | 20 % | **Completa** (documentos + matriz verificada por tests) |
-| 2 · Implementación AuthN/AuthZ | 40 % | **Implementada y probada**; falta validar `docker compose up` real en la VM |
-| 3 · Auditoría cruzada | 25 % | Metodología, plantillas Burp e informe **preparados**; ejecución depende del equipo emparejado |
-| 4 · Remediación y defensa | 15 % | Flujo de remediación y guion de demo **preparados**; fixes dependen del informe recibido |
+| 1 · Modelado de amenazas y política | 20 % | **Completa** (actualizada con el hardening: STRIDE S-08/S-09, R-04/R-05, I-07/I-08, D-06, E-09/E-10) |
+| 2 · Implementación AuthN/AuthZ | 40 % | **Implementada, endurecida y verificada en un despliegue Docker real** (con sustitutos locales de las imágenes públicas) |
+| 3 · Auditoría cruzada | 25 % | Metodología y plantillas listas (ahora sobre HTTPS); ejecución depende del equipo emparejado |
+| 4 · Remediación y defensa | 15 % | Flujo de remediación listo; guion de demo ampliado (D13 truncado detectado, D14 fail-closed) |
 
 ## Checklist de requisitos
-Detalle completo: `docs/requirements/traceability.md`.
+Detalle: `docs/requirements/traceability.md`.
 
-- [x] F1-01 Diagrama de arquitectura
-- [x] F1-02 Matriz 4 roles con permisos explícitos (72 combinaciones testeadas)
-- [x] F1-03 RBAC formal + ABAC-01 (horario) + ABAC-02 (IP) + MFA-01
-- [x] F1-04/05 Política: menor privilegio, SoD, ciclo de vida de cuentas
-- [x] F1-06 STRIDE 6 categorías → mitigación → test
-- [x] F2-03 Argon2id · [x] F2-04 TOTP cifrado · [x] F2-05 RS256 15 m / 7 d cookie HttpOnly
-- [x] F2-06/09 Secretos solo por entorno · [x] F2-07 Lockout · [x] F2-08 Rate limit 5/min
-- [x] F2-10/12 PEP middleware + PDP separado · [x] F2-11 Predicados de propiedad en SQL · [x] F2-13 Endpoints documentados
-- [x] F2-14/15/16 Audit INSERT-only, eventos, endpoint solo auditor
-- [~] F2-02 Compose de un comando — sintaxis validada, componentes probados nativamente; **falta arranque real en VM**
-- [x] F3-01/02 Metodología + plantillas Burp · [ ] F3-03 Informe con hallazgos reales
-- [ ] F4-01 Fixes con commit · [~] F4-02 Presentación (guion listo; faltan hallazgos/fixes)
+- [x] F1-01…F1-06 Arquitectura, matriz 4 roles (72 celdas testeadas), RBAC + ABAC-01/02 + MFA-01, política, STRIDE
+- [x] F2-03 Argon2id · [x] F2-04 TOTP cifrado · [x] F2-05 RS256 15 m / 7 d · [x] F2-05b TLS + cookie `Secure`
+- [x] F2-06/09 Secretos solo por entorno · [x] F2-07 Lockout · [x] F2-08 Rate limit 5/min (normalizado, atómico)
+- [x] F2-10/12 PEP middleware + PDP · [x] F2-11 Predicados SQL (sin canal lateral) · [x] F2-13 Endpoints documentados
+- [x] F2-14/15/16 Audit INSERT-only + fail-closed + checkpoints firmados + endpoint solo auditor
+- [~] F2-02 Compose de un comando — **verificado desde cero con `compose.yaml` y `Dockerfile` reales** (39/39), pero con imágenes base sustituidas; falta repetir con las oficiales en la VM
+- [x] F3-01/02 Metodología + plantillas Burp · [ ] F3-03 Informe con hallazgos del equipo auditor
+- [ ] F4-01 Fixes de hallazgos externos · [~] F4-02 Presentación (guion listo; faltan hallazgos externos)
 
-## Hitos completados
-1. M0 — `CLAUDE.md`, `PROGRESS.md`, matriz de trazabilidad.
-2. M1 — Documentación Fase 1 (arquitectura, control de acceso, política, STRIDE).
-3. M2–M4 — API completa: auth (registro, login, MFA, refresh rotation, logout, reset, cambio de contraseña),
-   PDP/PEP, negocio (gastos con SoD), administración, auditoría con hash-chain.
-4. M5 — `Dockerfile` multi-stage (runtime no-root + test), `compose.yaml` (init de secretos, redes internas,
-   healthchecks, `read_only`, `cap_drop`), roles PostgreSQL de mínimo privilegio.
-5. M6 — 256 tests + smoke test E2E.
-6. M7 — Documentación Fase 3/4, README.
+## Hitos de la sesión 2 (hardening)
+1. **Línea base:** 256 passed; 7 PoCs reproducidos; `pip-audit` sin advisories (`docs/security-hardening/evidence/`).
+2. **SEC-02:** audit fail-closed con política documentada; sink secundario CRITICAL; readiness.
+3. **SEC-03:** checkpoints Ed25519 + ancla externa; migración `0002` (no destructiva).
+4. **SEC-04/06/07:** IDOR sin oráculo de coste; verificación de Origin; registro uniforme; normalización en el limitador.
+5. **SEC-01/05/08:** nginx TLS, PKI de laboratorio, redes `frontend`/`edge`/`backend`, allowlist estricta, perfil `hardened`, override HTTP aislado.
+6. **Verificación real:** despliegue limpio + `scripts/verify_deployment.py` 39/39; suite dentro del contenedor 314 passed.
+7. **Hallazgo durante el ensayo de la demo:** BD caída ⇒ 500 genérico → corregido a 503 (`test_database_outage_is_503_not_500`).
 
-## Resultados de pruebas (ejecutadas de verdad en esta sesión)
-Entorno: Python 3.13, PostgreSQL 16 y Redis 7 **nativos** (mismo motor que en compose), BD aislada `secureid_test`.
-
-| Suite | Resultado |
+## Resultados de pruebas (ejecutadas de verdad)
+| Prueba | Resultado |
 |---|---|
-| `tests/unit` | **137 passed** |
-| `tests/integration` | **30 passed** |
-| `tests/security` | **89 passed** |
-| Total (`./scripts/dev_stack.sh test`, flujo idéntico al contenedor de tests) | **256 passed, 0 failed, 0 skipped** (3 ejecuciones completas, sin fallos intermitentes) |
-| `scripts/smoke_test.py` contra uvicorn real + datos demo | **25/25** comprobaciones |
-| Flujo MFA admin/auditor contra servidor real | 403 sin MFA → enrolamiento → 200 con MFA; `/audit/verify` `valid: true` |
-| `docker compose config --quiet` | OK |
+| `./scripts/dev_stack.sh test` (nativo, BD aislada `secureid_test`) | **314 passed**, 0 failed, 0 skipped |
+| `docker compose --profile test run --rm tests test` (dentro del despliegue) | **314 passed** |
+| `scripts/verify_deployment.py --privileged-checks` en despliegue limpio (`secureid-verify3`) | **39/39** (incl. smoke E2E HTTPS 26/26, sonda LAN netns, aislamiento L4, CapEff=0) |
+| nginx TLS nativo | TLS 1.0/1.1 rechazados; 1.2/1.3 OK; HSTS; 301; 6 cabeceras de IP falsificadas → 403 |
+| PoCs de la línea base tras corregir | 6/7 ya no se reproducen; el 7.º = ventana residual documentada (RR-05) |
+| Transición lab → hardened sobre volúmenes existentes | 10 cuentas demo desactivadas, `/docs` 404, sin pérdida de datos |
+| `pip-audit -r requirements.txt` | Sin vulnerabilidades conocidas (2026-11-16) |
 
-**No ejecutado aquí:** `docker compose up --build` / `docker compose --profile test run --rm tests`
-(el registro de imágenes Docker Hub está bloqueado en el entorno de construcción).
+**No verificado aquí:** imágenes oficiales de Docker Hub (bloqueado), capacidades del nginx oficial, entrega real de
+correo en Mailpit, medición estadística de tiempos en login/reset.
 
 ## Trabajo pendiente
-1. **En la VM Ubuntu 22.04**: `docker compose up -d --build` desde cero → `docker compose ps` (todo healthy) →
-   `docker compose --profile test run --rm tests` → `python3 scripts/smoke_test.py --credentials …`. Marcar F2-02 `[x]` con la salida.
-2. Verificar en la VM que los UID asumidos coinciden: postgres:16-alpine = 70, redis:7-alpine = 999
-   (`docker compose run --rm --no-deps --entrypoint id db` / `… redis`). Si no, ajustar `PG_UID`/`REDIS_UID` en `scripts/generate_secrets.py`.
-3. Confirmar que la etiqueta `axllent/mailpit:v1.21` existe al hacer `pull` (si no, fijar la versión de parche vigente).
-4. Ajustar `ADMIN_ALLOWED_NETWORKS` si la LAN del laboratorio usa 172.16.0.0/12.
-5. Fase 3: ejecutar la auditoría contra el equipo emparejado y llenar el informe.
-6. Fase 4: aplicar fixes con el flujo de `remediation-workflow.md`; actualizar la presentación.
-7. Asignar responsables (Estudiantes 1–4) en la agenda de la presentación.
+1. **En la VM** (con Docker Hub): fijar `TLS_SANS` y `PUBLIC_BASE_URL` con la IP de la VM en `.env` → `docker compose up -d --build`
+   → `sudo python3 scripts/verify_deployment.py --privileged-checks` (guardar la salida como evidencia) →
+   `docker compose --profile test run --rm tests`. Si pasa, marcar F2-02 `[x]`.
+2. Confirmar que existen las etiquetas `axllent/mailpit:v1.21` y `nginx:1.27-alpine` en el `pull`.
+3. Decidir la red de gestión: añadir la IP `/32` de la laptop del equipo a `ADMIN_ALLOWED_NETWORKS` (y valorar quitar el gateway, RR-07).
+4. Fase 3: auditoría contra el equipo emparejado. Entregarle la URL https, una credencial estándar y `ca.crt`.
+5. Fase 4: aplicar fixes con `remediation-workflow.md`; asignar responsables en la agenda de la presentación.
 
-## Problemas conocidos / riesgos
-| ID | Descripción | Mitigación |
-|---|---|---|
-| K-01 | Laboratorio en HTTP (sin TLS): tokens visibles en la LAN; `COOKIE_SECURE=false` por defecto | Reverse proxy TLS + `COOKIE_SECURE=true` en producción |
-| K-02 | Truncado de la cola del audit log no detectable por el hash-chain (RR-05) | Anclar el último hash externamente; test que fija el comportamiento |
-| K-03 | Rate limit por IP: un equipo auditor detrás de una sola IP comparte el cupo de 5/min | Comportamiento exigido por el enunciado; documentado en la metodología |
-| K-04 | FastAPI fijado en 0.136.3 (≥ 0.137 cambia el registro interno de rutas) | Actualizar solo adaptando `resolve_route`; el arranque falla de forma segura si no |
-| K-05 | Registro devuelve 409 con email duplicado (enumeración en registro) | Trade-off documentado (SUP-04); rate limit 10/min por IP |
+## Problemas conocidos / riesgos residuales
+Lista completa y razonada en `docs/security-hardening/README.md` §6 (RR-01…RR-11). Los más relevantes:
+- RR-05: ventana residual del audit (< 10 eventos sin anclar, informada como `unanchored_tail`).
+- RR-06: root del host puede reescribir el ancla (solución real: replicarla fuera de la VM).
+- RR-07: contenedores del mismo host llegan como el gateway (necesitan igualmente token + MFA).
+- RR-08: refresh concurrente revoca la familia (detección estricta deliberada).
+- K-04: FastAPI fijado en 0.136.3 (la 0.137+ cambia el registro de rutas; el arranque falla de forma segura).
 
 ## Siguiente paso accionable
-En la VM: `git clone … && cd secureid-core && docker compose up -d --build && docker compose ps`.
+En la VM: `docker compose up -d --build && sudo python3 scripts/verify_deployment.py --privileged-checks`.

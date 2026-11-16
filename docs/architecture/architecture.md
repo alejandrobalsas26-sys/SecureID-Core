@@ -1,7 +1,8 @@
 # Arquitectura de SecureID Core
 
 **Fase 1 — Entregable: diagrama de arquitectura del sistema.**
-Versión 1.0 · Estado: diseño aprobado antes de implementación (quality gate F1 → F2).
+Versión 1.1 · Estado: diseño F1 + hardening del 2026-11-16 (proxy TLS, redes segmentadas, checkpoints del audit).
+Detalle de red/TLS: `docs/security-hardening/01-tls-network.md`.
 
 ## 1. Vista de componentes
 
@@ -36,7 +37,7 @@ flowchart LR
         VOL -.-> R
     end
 
-    C -- "HTTP :8000" --> SH --> RL --> PEP
+    C -- "HTTPS :443 (nginx TLS, XFF sobrescrito)" --> SH --> RL --> PEP
     PEP <--> PDP
     PEP <--> REG
     PEP --> API --> SVC --> DB
@@ -64,11 +65,12 @@ Orden real de la pila de middleware (de fuera hacia dentro):
 
 | ID | Límite | Control |
 |---|---|---|
-| TB1 | Internet/LAN → contenedor app | Único puerto publicado (8000). Rate limit, PEP deny-by-default, validación Pydantic `extra=forbid` |
+| TB0 | LAN → proxy nginx | Único servicio publicado (443/80→301). TLS 1.2/1.3, HSTS, `X-Forwarded-For` sobrescrito, cabeceras de reescritura eliminadas, `limit_req` |
+| TB1 | proxy → app (red `edge`, internal) | App sin puertos publicados; solo confía en XFF del proxy (`172.30.20.10`). Rate limit, PEP deny-by-default, validación Pydantic `extra=forbid`, verificación de Origin en endpoints con cookie |
 | TB2 | app → PostgreSQL | Red `backend` interna, sin puerto publicado; rol de mínimo privilegio; consultas parametrizadas |
 | TB3 | app → Redis | Red interna, `requirepass`, sin puerto publicado |
-| TB4 | Cabeceras de proxy | `X-Forwarded-For` ignorado salvo que el peer TCP ∈ `TRUSTED_PROXIES` |
-| TB5 | Secretos | Volumen `secrets` solo montado donde se necesita; archivos 0600/0640; nunca en imagen ni git |
+| TB4 | Cabeceras de proxy | `X-Forwarded-For` ignorado salvo que el peer TCP ∈ `TRUSTED_PROXIES` (solo la IP fija del nginx); uvicorn `--no-proxy-headers` |
+| TB5 | Secretos | Volúmenes separados: `secrets` (app/db/redis), `secrets-admin` (db/migrate/tests: superusuario, owner, clave de la CA), `tls` (solo proxy), `audit-anchor` (solo app). Archivos 0400/0440 por UID de servicio; nunca en imagen ni git |
 
 ## 4. Flujo de autenticación
 
@@ -226,8 +228,12 @@ erDiagram
 flowchart TB
     subgraph VM["Ubuntu Server 22.04 LTS"]
         subgraph net_front["frontend (bridge)"]
-            app["app :8000 → host 0.0.0.0:8000"]
+            proxy["proxy nginx :8443/:8080 → host 443/80"]
         end
+        subgraph net_edge["edge (internal: true)"]
+            app["app :8000 (sin puertos publicados)"]
+        end
+        proxy --- app
         subgraph net_back["backend (internal: true)"]
             db["db (postgres:16-alpine)<br/>sin puertos publicados"]
             redis["redis (redis:7-alpine)<br/>sin puertos publicados"]
@@ -238,23 +244,23 @@ flowchart TB
         app --- redis
         app --- mail
     end
-    lab["Equipo auditor (LAN)"] -->|":8000"| app
+    lab["Equipo auditor (LAN)"] -->|"HTTPS :443"| proxy
 ```
 
-- `app` está en ambas redes; `db` y `redis` solo en `backend` (`internal: true` ⇒ sin salida a Internet ni exposición).
+- `proxy` está en `frontend` + `edge`; `app` en `edge` + `backend`; `db` y `redis` solo en `backend`. `edge` y `backend` son `internal: true` (sin salida ni exposición). Verificado con un host LAN emulado: `docs/security-hardening/evidence/deployment-verification.txt`.
 - Mailpit UI se publica solo en `127.0.0.1` del host (el auditor externo no lo ve).
-- Orden de arranque: `init` (completed) → `db`/`redis` (healthy) → `migrate` (completed) → `app` (healthy).
+- Orden de arranque: `init` (completed) → `db`/`redis` (healthy) → `migrate` (completed) → `app` (healthy) → `proxy` (healthy).
 
 ## 8. Gestión de secretos (primer arranque)
 
 ```mermaid
 flowchart LR
     S["docker compose up -d --build"] --> I{"¿/secrets/.initialized?"}
-    I -- no --> G["init genera:<br/>RSA-3072 jwt_private.pem / jwt_public.pem<br/>mfa_encryption_key (32 B)<br/>db_owner_password, db_app_password<br/>redis.conf (requirepass aleatorio)"]
+    I -- no --> G["init genera:<br/>RSA-3072 jwt_private.pem / jwt_public.pem<br/>mfa_encryption_key (32 B) · audit_signing_key.pem (Ed25519)<br/>db_superuser/owner/app passwords · redis.conf<br/>CA de laboratorio + tls.crt/tls.key (proxy)"]
     I -- sí --> K["reutiliza"]
     G --> E["entrypoint.sh exporta<br/>JWT_PRIVATE_KEY, JWT_PUBLIC_KEY,<br/>MFA_ENCRYPTION_KEY, DATABASE_URL, REDIS_URL"]
     K --> E
-    E --> U["uvicorn app.main:app"]
+    E --> U["uvicorn app.main:create_app"]
 ```
 
 Precedencia: variable de entorno explícita (`.env`) > archivo generado en el volumen. Así se cumple
