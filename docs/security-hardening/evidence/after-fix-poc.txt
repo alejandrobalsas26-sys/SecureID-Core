@@ -1,0 +1,29 @@
+Re-ejecución de los PoCs de la línea base contra el código corregido (3 corridas).
+FAILED = la debilidad ya NO se reproduce. PASSED restante = test_poc_sec03 (truncado dentro de la ventana residual < AUDIT_CHECKPOINT_EVERY, documentado RR-05).
+
+median existing-foreign=11.64ms random=11.52ms ratio=1.01
+FAILED tests/poc/test_baseline_findings.py::test_poc_sec02_audit_failure_is_silent
+FAILED tests/poc/test_baseline_findings.py::test_poc_sec04_idor_existence_timing_oracle
+FAILED tests/poc/test_baseline_findings.py::test_poc_sec05_default_allowlist_admits_any_docker_or_lan_172
+FAILED tests/poc/test_baseline_findings.py::test_poc_sec07_registration_enumeration
+FAILED tests/poc/test_baseline_findings.py::test_poc_sec07_rate_limit_identity_bypass_with_unicode_domain
+FAILED tests/poc/test_baseline_findings.py::test_poc_sec06_refresh_accepts_cross_origin
+========================= 6 failed, 1 passed in 3.28s ==========================
+---
+median existing-foreign=12.26ms random=9.19ms ratio=1.33
+FAILED tests/poc/test_baseline_findings.py::test_poc_sec02_audit_failure_is_silent
+FAILED tests/poc/test_baseline_findings.py::test_poc_sec05_default_allowlist_admits_any_docker_or_lan_172
+FAILED tests/poc/test_baseline_findings.py::test_poc_sec07_registration_enumeration
+FAILED tests/poc/test_baseline_findings.py::test_poc_sec07_rate_limit_identity_bypass_with_unicode_domain
+FAILED tests/poc/test_baseline_findings.py::test_poc_sec06_refresh_accepts_cross_origin
+========================= 5 failed, 2 passed in 3.09s ==========================
+---
+median existing-foreign=10.57ms random=16.20ms ratio=0.65
+FAILED tests/poc/test_baseline_findings.py::test_poc_sec02_audit_failure_is_silent
+FAILED tests/poc/test_baseline_findings.py::test_poc_sec04_idor_existence_timing_oracle
+FAILED tests/poc/test_baseline_findings.py::test_poc_sec05_default_allowlist_admits_any_docker_or_lan_172
+FAILED tests/poc/test_baseline_findings.py::test_poc_sec07_registration_enumeration
+FAILED tests/poc/test_baseline_findings.py::test_poc_sec07_rate_limit_identity_bypass_with_unicode_domain
+FAILED tests/poc/test_baseline_findings.py::test_poc_sec06_refresh_accepts_cross_origin
+========================= 6 failed, 1 passed in 3.37s ==========================
+---

@@ -16,16 +16,17 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from sqlalchemy import select  # noqa: E402
+from sqlalchemy import select, update  # noqa: E402
 
 from app.auth.passwords import hash_password  # noqa: E402
+from app.core.demo import DEMO_DOMAIN, disable_demo_accounts  # noqa: E402
 from app.db.session import get_sessionmaker  # noqa: E402
 from app.models import Department, User  # noqa: E402
 
 DEPARTMENTS = ["Finanzas", "Operaciones", "Tecnologia"]
 ACCOUNTS = [
     # email, full name, role, department
-    ("admin@secureid.lab", "Admin Lab", "admin", "Tecnologia"),
+    (f"admin@{DEMO_DOMAIN}", "Admin Lab", "admin", "Tecnologia"),
     ("auditor@secureid.lab", "Auditor Lab", "auditor", None),
     ("gerente.finanzas@secureid.lab", "Gerente Finanzas", "manager", "Finanzas"),
     ("ana.finanzas@secureid.lab", "Ana Empleada", "employee", "Finanzas"),
@@ -43,8 +44,20 @@ def _password() -> str:
 def main() -> int:
     out_dir = Path(os.environ.get("SECRETS_DIR", "/run/secureid"))
     cred_file = out_dir / "demo_credentials.txt"
+    profile = os.environ.get("DEPLOYMENT_PROFILE", "lab")
     db = get_sessionmaker()()
     try:
+        if profile != "lab":
+            # SEC-08: a hardened deployment never seeds and neutralises demo accounts left from a lab run
+            n = disable_demo_accounts(db)
+            db.commit()
+            if cred_file.exists():
+                cred_file.unlink()
+            print(f"[seed] perfil {profile}: sin datos demo; {n} cuenta(s) demo desactivadas y sesiones revocadas")
+            return 0
+        if os.environ.get("SEED_DEMO_DATA", "true").lower() != "true":
+            print("[seed] SEED_DEMO_DATA=false: sin datos demo")
+            return 0
         if db.execute(select(User).where(User.role == "admin")).first() is not None:
             print("[seed] ya existe un administrador: sin cambios")
             return 0

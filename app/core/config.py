@@ -18,6 +18,7 @@ _FILE_BACKED = (
     "JWT_PRIVATE_KEY",
     "JWT_PUBLIC_KEY",
     "MFA_ENCRYPTION_KEY",
+    "AUDIT_SIGNING_KEY",
     "DATABASE_URL",
     "REDIS_URL",
 )
@@ -39,6 +40,8 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=None, extra="ignore", case_sensitive=True)
 
     APP_ENV: str = "production"
+    # lab: academic demo (seeded synthetic accounts allowed) · hardened: strict checks at boot
+    DEPLOYMENT_PROFILE: str = "lab"
     APP_NAME: str = "SecureID Core"
     ENABLE_DOCS: bool = True
     LOG_LEVEL: str = "INFO"
@@ -49,6 +52,11 @@ class Settings(BaseSettings):
     JWT_PRIVATE_KEY: str = Field(min_length=1)
     JWT_PUBLIC_KEY: str = Field(min_length=1)
     MFA_ENCRYPTION_KEY: str = Field(min_length=1)  # base64url, 32 bytes
+    AUDIT_SIGNING_KEY: str = Field(min_length=1)   # Ed25519 PEM (checkpoint signatures)
+
+    # --- Audit tamper evidence (SEC-03) ---
+    AUDIT_ANCHOR_PATH: str = "/var/lib/secureid/anchor/audit-anchors.jsonl"
+    AUDIT_CHECKPOINT_EVERY: int = Field(default=10, ge=1, le=10_000)
 
     # --- JWT ---
     JWT_ISSUER: str = "secureid-core"
@@ -73,7 +81,9 @@ class Settings(BaseSettings):
 
     # --- Password reset ---
     RESET_TOKEN_TTL_SECONDS: int = 15 * 60
-    PUBLIC_BASE_URL: str = "http://localhost:8000"
+    PUBLIC_BASE_URL: str = "https://localhost"
+    # Extra origins allowed to call cookie-authenticated endpoints (CSRF defence, SEC-06)
+    CSRF_TRUSTED_ORIGINS: str = ""
     MAIL_BACKEND: str = "smtp"  # smtp | memory
     SMTP_HOST: str = "mailpit"
     SMTP_PORT: int = 1025
@@ -86,7 +96,8 @@ class Settings(BaseSettings):
     ABAC_WORK_DAYS: str = "mon,tue,wed,thu,fri,sat,sun"
 
     # --- ABAC-02 source IP ---
-    ADMIN_ALLOWED_NETWORKS: str = "127.0.0.1/32,::1/128,172.16.0.0/12"
+    ADMIN_ALLOWED_NETWORKS: str = "127.0.0.1/32,::1/128"
+    ALLOW_BROAD_ADMIN_NETWORKS: bool = False  # explicit opt-in for prefixes wider than /24 (v4) or /64 (v6)
     TRUSTED_PROXIES: str = ""
 
     # --- MFA-01 ---
@@ -126,6 +137,23 @@ class Settings(BaseSettings):
             raise ValueError("JWT_PRIVATE_KEY debe ser una clave PEM")
         # Parse networks eagerly so a typo fails at boot, not at request time.
         _ = self.admin_networks, self.trusted_proxies, self.work_days
+        for net in self.admin_networks:
+            too_broad = net.prefixlen < (24 if net.version == 4 else 64)
+            if too_broad and not self.ALLOW_BROAD_ADMIN_NETWORKS:
+                raise ValueError(f"ADMIN_ALLOWED_NETWORKS demasiado amplio: {net} "
+                                 "(use redes de gestión /24 o más estrechas, o ALLOW_BROAD_ADMIN_NETWORKS=true)")
+        for net in self.trusted_proxies:
+            if net.prefixlen < (24 if net.version == 4 else 64):
+                raise ValueError(f"TRUSTED_PROXIES demasiado amplio: {net} (indique la IP exacta del proxy)")
+        if self.DEPLOYMENT_PROFILE not in {"lab", "hardened"}:
+            raise ValueError("DEPLOYMENT_PROFILE debe ser lab|hardened")
+        if self.DEPLOYMENT_PROFILE == "hardened":
+            if not self.COOKIE_SECURE:
+                raise ValueError("Perfil hardened exige COOKIE_SECURE=true (TLS)")
+            if self.ENABLE_DOCS:
+                raise ValueError("Perfil hardened exige ENABLE_DOCS=false")
+            if not self.PUBLIC_BASE_URL.startswith("https://"):
+                raise ValueError("Perfil hardened exige PUBLIC_BASE_URL https://")
         return self
 
     # --- Derived helpers ---
@@ -154,6 +182,15 @@ class Settings(BaseSettings):
     @staticmethod
     def _networks(raw: str) -> tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]:
         return tuple(ipaddress.ip_network(n.strip(), strict=False) for n in raw.split(",") if n.strip())
+
+    @property
+    def trusted_origins(self) -> frozenset[str]:
+        def origin(u: str) -> str:
+            from urllib.parse import urlsplit
+            p = urlsplit(u.strip())
+            return f"{p.scheme}://{p.netloc}".lower()
+        extra = [o for o in self.CSRF_TRUSTED_ORIGINS.split(",") if o.strip()]
+        return frozenset(origin(u) for u in [self.PUBLIC_BASE_URL, *extra])
 
     @property
     def admin_networks(self):

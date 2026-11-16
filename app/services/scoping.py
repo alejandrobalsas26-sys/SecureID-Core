@@ -6,7 +6,7 @@ same statement that reads/modifies the row (no check-then-act race), e.g.
 """
 from __future__ import annotations
 
-from sqlalchemy import ColumnElement, false, select, true
+from sqlalchemy import ColumnElement, and_, case, false, select, true
 from sqlalchemy.orm import Session
 
 from app.core.errors import ServiceError
@@ -49,25 +49,33 @@ def explain_miss(db: Session, meta: RequestMeta, model, obj_id, visibility, obli
                  sod_message: str = "Operación no permitida por separación de funciones") -> ServiceError:
     """Classify a scoped statement that matched 0 rows, audit it, and return the error to raise.
 
-    * object does not exist                 → 404
-    * exists but outside visibility scope    → 404 + authz.idor_attempt (no existence leak)
+    * object does not exist                 → 404 + resource.not_found
+    * exists but outside visibility scope    → 404 + authz.idor_attempt
     * visible but excluded by an obligation  → 403 + authz.sod_violation
     * visible, allowed, wrong state          → 409
+
+    SEC-04: for a caller who CANNOT see the object, "missing" and "foreign" are made
+    indistinguishable not only in the response but in the work performed: both run
+    exactly ONE classification query (a single round-trip that evaluates the
+    visibility predicate server-side) and write exactly ONE audit event. Obligation
+    and state details are only evaluated — and only revealed — for visible objects.
     """
-    exists = db.execute(select(model.id).where(model.id == obj_id)).first() is not None
-    if not exists:
+    action = meta.auth.decision.action if meta.auth else None
+    obl = and_(*obligations) if obligations else true()
+    row = db.execute(
+        select(case((visibility, True), else_=False).label("visible"),
+               case((and_(visibility, obl), True), else_=False).label("obligations_ok"))
+        .select_from(model).where(model.id == obj_id)
+    ).first()
+    if row is None or not row.visible:
+        meta.audit_best_effort("authz.idor_attempt" if row is not None else "resource.not_found", "denied",
+                               action=action, resource_id=str(obj_id),
+                               reason="object_outside_scope" if row is not None else "no_such_object")
         return ServiceError(404, "Recurso no encontrado")
-    visible = db.execute(select(model.id).where(model.id == obj_id, visibility)).first() is not None
-    if not visible:
-        meta.audit("authz.idor_attempt", "denied", action=meta.auth.decision.action if meta.auth else None,
-                   resource_id=str(obj_id), reason="object_outside_scope")
-        return ServiceError(404, "Recurso no encontrado")
-    if obligations:
-        ok = db.execute(select(model.id).where(model.id == obj_id, visibility, *obligations)).first() is not None
-        if not ok:
-            meta.audit("authz.sod_violation", "denied", action=meta.auth.decision.action if meta.auth else None,
-                       resource_id=str(obj_id), reason="obligation_violated")
-            return ServiceError(403, sod_message)
+    if not row.obligations_ok:
+        meta.audit_best_effort("authz.sod_violation", "denied", action=action, resource_id=str(obj_id),
+                               reason="obligation_violated")
+        return ServiceError(403, sod_message)
     if state_pred is not None:
         return ServiceError(409, "El recurso no está en un estado que permita esta operación")
     return ServiceError(404, "Recurso no encontrado")

@@ -6,7 +6,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.api.deps import authed_meta
-from app.audit.service import verify_chain
+from app.audit.service import key_id, public_key_pem, verify_integrity
 from app.db.session import get_db
 from app.models.audit import AuditLog
 from app.schemas.business import AuditEventOut, ChainReportOut
@@ -43,7 +43,10 @@ def events(event_type: str | None = Query(None, max_length=64), outcome: str | N
 
 
 @router.get("/verify", name="audit:verify", response_model=ChainReportOut,
-            summary="auditor · verifica la integridad del hash-chain")
+            summary="auditor · hash-chain + checkpoints Ed25519 + ancla externa")
 def verify(db: Session = Depends(get_db), meta: RequestMeta = Depends(authed_meta)):
-    r = verify_chain(db)
-    return ChainReportOut(valid=r.valid, checked=r.checked, first_broken_id=r.first_broken_id, reason=r.reason)
+    r = verify_integrity(db)
+    return ChainReportOut(valid=r.valid, checked=r.checked, first_broken_id=r.first_broken_id, reason=r.reason,
+                          checkpoints_verified=r.checkpoints_verified, anchors_verified=r.anchors_verified,
+                          unanchored_tail=r.unanchored_tail, signing_key_id=key_id(),
+                          signing_public_key=public_key_pem())

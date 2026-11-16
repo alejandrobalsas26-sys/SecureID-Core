@@ -23,8 +23,9 @@ def create(db: Session, meta: RequestMeta, data: ExpenseIn) -> Expense:
         raise ServiceError(409, "Su cuenta no tiene departamento asignado")
     exp = Expense(owner_id=s.id, department_id=s.department_id, description=data.description, amount=data.amount)
     db.add(exp)
-    db.commit()
+    db.flush()
     meta.audit("expense.created", "success", action="expense:create", resource_id=str(exp.id))
+    db.commit()
     return exp
 
 
@@ -58,9 +59,9 @@ def update_(db: Session, meta: RequestMeta, expense_id: uuid.UUID, data: Expense
     if res is None:
         db.rollback()
         raise explain_miss(db, meta, Expense, expense_id, vis, [], state_pred=SUBMITTED)
-    db.commit()
     meta.audit("expense.updated", "success", action="expense:update", resource_id=str(expense_id),
                details={"fields": ",".join(sorted(values))})
+    db.commit()
     return db.get(Expense, expense_id)
 
 
@@ -70,8 +71,8 @@ def delete_(db: Session, meta: RequestMeta, expense_id: uuid.UUID) -> None:
     if res is None:
         db.rollback()
         raise explain_miss(db, meta, Expense, expense_id, vis, [], state_pred=SUBMITTED)
-    db.commit()
     meta.audit("expense.deleted", "success", action="expense:delete", resource_id=str(expense_id))
+    db.commit()
 
 
 def review(db: Session, meta: RequestMeta, expense_id: uuid.UUID, approve: bool, comment: str | None) -> Expense:
@@ -90,7 +91,7 @@ def review(db: Session, meta: RequestMeta, expense_id: uuid.UUID, approve: bool,
         db.rollback()
         raise explain_miss(db, meta, Expense, expense_id, vis, obl, state_pred=SUBMITTED,
                            sod_message="No puede revisar sus propias solicitudes (separación de funciones)")
-    db.commit()
     meta.audit("expense.approved" if approve else "expense.rejected", "success", action="expense:review",
                resource_id=str(expense_id))
+    db.commit()
     return db.get(Expense, expense_id)

@@ -20,6 +20,14 @@ class ServiceError(Exception):
 
 
 def install_error_handlers(app: FastAPI) -> None:
+    from app.audit.service import AuditWriteError
+
+    @app.exception_handler(AuditWriteError)
+    async def _audit_unavailable(_: Request, exc: AuditWriteError):
+        # SEC-02 fail-closed: the business transaction was rolled back by get_db().
+        return JSONResponse({"detail": "Servicio temporalmente no disponible (auditoría)"}, status_code=503,
+                            headers={"Retry-After": "5"})
+
     @app.exception_handler(ServiceError)
     async def _service_error(_: Request, exc: ServiceError):
         return JSONResponse({"detail": exc.detail}, status_code=exc.status_code, headers=exc.headers)

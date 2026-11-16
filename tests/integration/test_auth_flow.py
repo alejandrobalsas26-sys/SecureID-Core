@@ -4,9 +4,7 @@ from tests.helpers import bearer, login, use_refresh
 
 def test_register_login_me(client, admin_engine):
     r = client.post("/api/v1/auth/register", json={"email": "Nuevo@Test.lab", "full_name": "Nuevo", "password": "Un-Buen-Pass-2026"})
-    assert r.status_code == 201, r.text
-    body = r.json()
-    assert body["role"] == "employee" and body["email"] == "nuevo@test.lab" and body["department_id"] is None
+    assert r.status_code == 202, r.text
     assert "password" not in r.text and "hash" not in r.text
 
     r = login(client, "nuevo@test.lab", "Un-Buen-Pass-2026")
@@ -15,6 +13,7 @@ def test_register_login_me(client, admin_engine):
     assert r.json()["expires_in"] == 900
     me = client.get("/api/v1/users/me", headers=bearer(tok))
     assert me.status_code == 200 and me.json()["email"] == "nuevo@test.lab"
+    assert me.json()["role"] == "employee" and me.json()["department_id"] is None
     assert audit_events(admin_engine, "auth.login_success")
 
 
@@ -33,10 +32,16 @@ def test_register_weak_password_rejected(client):
     assert "password1234" not in r.text  # input never echoed
 
 
-def test_register_duplicate(client, f):
+def test_register_duplicate_is_indistinguishable(client, f):
+    """SEC-07 regression: same status and body for taken and free addresses; the owner is notified."""
+    from app.services import mailer
     u = f.user()
-    r = client.post("/api/v1/auth/register", json={"email": u.email, "full_name": "Xavier", "password": "Un-Buen-Pass-2026"})
-    assert r.status_code == 409
+    taken = client.post("/api/v1/auth/register", json={"email": u.email, "full_name": "Xavier", "password": "Un-Buen-Pass-2026"})
+    free = client.post("/api/v1/auth/register", json={"email": "libre@t.lab", "full_name": "Xavier", "password": "Un-Buen-Pass-2026"})
+    assert (taken.status_code, taken.json()) == (free.status_code, free.json()) == (202, free.json())
+    subjects = {m["To"]: m["Subject"] for m in mailer.OUTBOX}
+    assert "Intento de registro" in subjects[u.email] and "Cuenta creada" in subjects["libre@t.lab"]
+    assert login(client, u.email).status_code == 200  # existing account untouched
 
 
 def test_refresh_rotation(client, f):
@@ -80,7 +85,7 @@ def test_profile_update_cannot_touch_role(client, f):
 def test_health(client):
     assert client.get("/health/live").json() == {"status": "ok"}
     r = client.get("/health/ready")
-    assert r.status_code == 200 and r.json()["checks"] == {"database": True, "redis": True}
+    assert r.status_code == 200 and r.json()["checks"] == {"database": True, "redis": True, "audit_writer": True}
 
 
 def test_security_headers(client):

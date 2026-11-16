@@ -5,7 +5,7 @@ from dataclasses import dataclass
 
 from fastapi import Request
 
-from app.audit.service import AuditEvent, record
+from app.audit.service import AuditEvent, record, record_best_effort
 from app.middleware.pep import AuthContext
 
 
@@ -26,7 +26,12 @@ class RequestMeta:
                           method=self.method, path=self.path, **actor, **kw)
 
     def audit(self, event_type: str, outcome: str, **kw) -> None:
+        """Strict: raises AuditWriteError. Call BEFORE committing a security-relevant success."""
         record(self.event(event_type, outcome, **kw))
+
+    def audit_best_effort(self, event_type: str, outcome: str, **kw) -> bool:
+        """For outcomes that are already safe (denials, failures, revocations)."""
+        return record_best_effort(self.event(event_type, outcome, **kw))
 
 
 def meta_from(request: Request) -> RequestMeta:

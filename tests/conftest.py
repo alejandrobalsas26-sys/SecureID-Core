@@ -72,9 +72,14 @@ def _clean_state(request):
     from sqlalchemy import text
     with admin_engine.begin() as conn:
         conn.execute(text("TRUNCATE expenses, refresh_tokens, password_reset_tokens, users, departments CASCADE"))
-        conn.execute(text("ALTER TABLE audit_log DISABLE TRIGGER USER"))
-        conn.execute(text("TRUNCATE audit_log RESTART IDENTITY"))
-        conn.execute(text("ALTER TABLE audit_log ENABLE TRIGGER USER"))
+        for t in ("audit_log", "audit_checkpoints"):
+            conn.execute(text(f"ALTER TABLE {t} DISABLE TRIGGER USER"))
+            conn.execute(text(f"TRUNCATE {t} RESTART IDENTITY"))
+            conn.execute(text(f"ALTER TABLE {t} ENABLE TRIGGER USER"))
+    from app.core.config import get_settings
+    anchor = Path(get_settings().AUDIT_ANCHOR_PATH)
+    if anchor.exists():
+        anchor.unlink()
     from app.auth.ratelimit import get_redis
     r = get_redis()
     for pattern in ("rl:*", "totp:*"):

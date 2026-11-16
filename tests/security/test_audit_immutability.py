@@ -75,17 +75,3 @@ def test_hash_chain_detects_deletion(client, f, admin_engine):
         c.execute(text("ALTER TABLE audit_log ENABLE TRIGGER USER"))
     rep = client.get("/api/v1/audit/verify", headers=f.auth(aud)).json()
     assert rep["valid"] is False and rep["reason"].startswith("prev_hash")
-
-
-def test_tail_truncation_is_a_documented_limitation(client, f, admin_engine):
-    """Deleting the LAST rows is undetectable by a hash chain alone (needs an external
-    anchor). Documented as residual risk RR-05; this test pins the known behaviour."""
-    _seed_events(client, f)
-    with admin_engine.begin() as c:
-        c.execute(text("ALTER TABLE audit_log DISABLE TRIGGER USER"))
-        c.execute(text("DELETE FROM audit_log WHERE id = (SELECT max(id) FROM audit_log)"))
-        c.execute(text("ALTER TABLE audit_log ENABLE TRIGGER USER"))
-    from app.audit.service import verify_chain
-    from app.db.session import get_sessionmaker
-    with get_sessionmaker()() as db:
-        assert verify_chain(db).valid is True

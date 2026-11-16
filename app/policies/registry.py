@@ -16,6 +16,8 @@ class EndpointPolicy:
     action: Action | None = None  # None only for public endpoints
     public: bool = False
     rate_limit: str | None = None  # bucket name handled by RateLimitMiddleware
+    cookie_auth: bool = False      # authenticates with the refresh cookie ⇒ CSRF origin check (SEC-06)
+    audit_fail_open: bool = False  # revocation endpoints: never blocked by an audit outage (SEC-02)
     note: str = ""
 
 
@@ -30,14 +32,14 @@ ENDPOINT_POLICIES: dict[str, EndpointPolicy] = {
     "auth:register": P(public=True, rate_limit="register", note="Crea siempre rol employee"),
     "auth:login": P(public=True, rate_limit="login", note="5/min por IP y por email; lockout"),
     "auth:mfa_verify": P(public=True, rate_limit="mfa", note="Requiere mfa_token (JWT typ=mfa)"),
-    "auth:refresh": P(public=True, note="Requiere cookie refresh HttpOnly; rotación"),
-    "auth:logout": P(public=True, note="Revoca la familia del refresh de la cookie"),
+    "auth:refresh": P(public=True, cookie_auth=True, note="Cookie refresh HttpOnly; rotación; Origin verificado"),
+    "auth:logout": P(public=True, cookie_auth=True, note="Revoca la familia del refresh; Origin verificado"),
     "auth:reset_request": P(public=True, rate_limit="reset", note="Siempre 202; 5/min por IP y por email"),
     "auth:reset_confirm": P(public=True, rate_limit="reset", note="Token de un solo uso, 15 min"),
     # --- self service (authenticated) ---
     "auth:mfa_enroll": P(A.MFA_MANAGE),
     "auth:mfa_confirm": P(A.MFA_MANAGE),
-    "auth:logout_all": P(A.SESSION_REVOKE),
+    "auth:logout_all": P(A.SESSION_REVOKE, audit_fail_open=True),
     "users:me": P(A.PROFILE_READ),
     "users:me_update": P(A.PROFILE_UPDATE),
     "users:password_change": P(A.PASSWORD_CHANGE),
@@ -53,7 +55,7 @@ ENDPOINT_POLICIES: dict[str, EndpointPolicy] = {
     # --- administration ---
     "admin:users_list": P(A.USER_READ),
     "admin:users_update": P(A.USER_UPDATE),
-    "admin:users_revoke_sessions": P(A.USER_REVOKE_SESSIONS),
+    "admin:users_revoke_sessions": P(A.USER_REVOKE_SESSIONS, audit_fail_open=True),
     "admin:users_unlock": P(A.USER_UNLOCK),
     "admin:departments_create": P(A.DEPARTMENT_CREATE),
     # --- audit ---

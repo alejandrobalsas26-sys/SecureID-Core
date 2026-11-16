@@ -6,7 +6,7 @@ from app.core.config import get_settings
 from app.db.session import get_db
 from app.schemas.auth import (
     LoginIn, MfaChallengeOut, MfaConfirmIn, MfaEnrollOut, MfaVerifyIn, RegisterIn,
-    ResetConfirmIn, ResetRequestIn, TokenOut, UserOut,
+    ResetConfirmIn, ResetRequestIn, TokenOut,
 )
 from app.services import auth_service
 from app.services.auth_service import IssuedTokens
@@ -40,10 +40,22 @@ def _token_out(response: Response, tokens: IssuedTokens) -> TokenOut:
     return TokenOut(access_token=tokens.access_token, expires_in=get_settings().ACCESS_TOKEN_TTL_SECONDS)
 
 
-@router.post("/register", name="auth:register", status_code=201, response_model=UserOut,
-             summary="Público · crea cuenta con rol employee")
-def register(body: RegisterIn, db: Session = Depends(get_db), meta: RequestMeta = Depends(request_meta)):
-    return auth_service.register(db, meta, body.email, body.full_name, body.password)
+REGISTER_ACK = {"detail": "Solicitud recibida. Si los datos son válidos, la cuenta queda registrada y recibirá un correo."}
+
+
+@router.post("/register", name="auth:register", status_code=status.HTTP_202_ACCEPTED,
+             summary="Público · crea cuenta employee · respuesta uniforme (no enumera emails)")
+def register(body: RegisterIn, background: BackgroundTasks, db: Session = Depends(get_db),
+             meta: RequestMeta = Depends(request_meta)):
+    out = auth_service.register(db, meta, body.email, body.full_name, body.password)
+    if out.created:
+        background.add_task(send_mail, out.email, "SecureID Core · Cuenta creada",
+                            "Su cuenta fue creada con el rol employee. Un administrador asignará su departamento.")
+    else:
+        background.add_task(send_mail, out.email, "SecureID Core · Intento de registro",
+                            "Alguien intentó registrar una cuenta con este correo, que ya está registrado. "
+                            "Si fue usted, use 'Restablecer contraseña'. Si no, ignore este mensaje.")
+    return REGISTER_ACK
 
 
 @router.post("/login", name="auth:login", response_model=TokenOut | MfaChallengeOut,
@@ -82,8 +94,8 @@ def logout(request: Request, db: Session = Depends(get_db), meta: RequestMeta = 
              summary="Todos los roles · revoca todas las sesiones propias")
 def logout_all(db: Session = Depends(get_db), meta: RequestMeta = Depends(authed_meta)):
     auth_service.revoke_all_sessions(db, meta.auth.subject.id)
-    db.commit()
-    meta.audit("auth.logout_all", "success", action="session:revoke")
+    db.commit()  # revocation is never blocked by the audit writer
+    meta.audit_best_effort("auth.logout_all", "success", action="session:revoke")
     resp = Response(status_code=204)
     _clear_refresh_cookie(resp)
     return resp

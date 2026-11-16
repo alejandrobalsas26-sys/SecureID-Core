@@ -78,3 +78,8 @@ class ChainReportOut(BaseModel):
     checked: int
     first_broken_id: int | None
     reason: str | None
+    checkpoints_verified: int = 0
+    anchors_verified: int = 0
+    unanchored_tail: int = 0  # events newer than the last signed checkpoint (residual window)
+    signing_key_id: str | None = None
+    signing_public_key: str | None = None

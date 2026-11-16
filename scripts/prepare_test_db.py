@@ -40,5 +40,6 @@ subprocess.run([sys.executable, "-m", "alembic", "upgrade", "head"], check=True,
 with open("/tmp/test.env", "w") as fh:
     fh.write(f"DATABASE_URL=postgresql+psycopg://secureid_app:{app_pw}@{host}:{port}/{TEST_DB}\n")
     fh.write(f"TEST_ADMIN_DATABASE_URL=postgresql+psycopg://postgres:{su_pw}@{host}:{port}/{TEST_DB}\n")
+    fh.write(f"AUDIT_ANCHOR_PATH={os.environ.get('AUDIT_ANCHOR_PATH', '/tmp/secureid-test-anchor/audit-anchors.jsonl')}\n")
     fh.write(f"REDIS_URL=redis://:{redis_pw}@{os.environ.get('REDIS_HOST', 'redis')}:{os.environ.get('REDIS_PORT', '6379')}/1\n")
 print(f"[tests] base de datos aislada {TEST_DB} lista")

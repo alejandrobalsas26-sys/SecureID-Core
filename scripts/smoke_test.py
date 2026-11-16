@@ -90,13 +90,13 @@ def main() -> int:
     st, body, hdr = c.req("GET", "/health/live")
     check("health/live 200", st == 200)
     st, body, _ = c.req("GET", "/health/ready")
-    check("health/ready: BD y Redis OK", st == 200 and body["checks"] == {"database": True, "redis": True}, str(body))
+    check("health/ready: BD y Redis OK", st == 200 and all(body["checks"].values()), str(body))
     check("cabeceras de seguridad", hdr.get("x-content-type-options") == "nosniff" and hdr.get("x-frame-options") == "DENY" and "server" not in hdr)
 
     email = f"smoke-{secrets.token_hex(4)}@secureid.lab"
     pw = "Smoke-" + secrets.token_urlsafe(12)
     st, body, _ = c.req("POST", "/api/v1/auth/register", {"email": email, "full_name": "Smoke Test", "password": pw})
-    check("registro → 201 rol employee", st == 201 and body["role"] == "employee", f"{st} {body}")
+    check("registro → 202 respuesta uniforme", st == 202, f"{st} {body}")
     st, body, _ = c.req("POST", "/api/v1/auth/register", {"email": "x" + email, "full_name": "Evil", "password": pw, "role": "admin"})
     check("registro con role=admin → 422 (mass assignment)", st == 422, str(st))
 

@@ -23,8 +23,8 @@ def get_self(db: Session, meta: RequestMeta) -> User:
 
 def update_self(db: Session, meta: RequestMeta, full_name: str) -> User:
     db.execute(update(User).where(User.id == meta.auth.subject.id).values(full_name=full_name))
-    db.commit()
     meta.audit("user.profile_updated", "success", action="profile:update")
+    db.commit()
     return get_self(db, meta)
 
 
@@ -67,33 +67,35 @@ def admin_update(db: Session, meta: RequestMeta, user_id: uuid.UUID, data: Admin
     if before and (("role" in values and values["role"] != before.role) or
                    ("is_active" in values and values["is_active"] != before.is_active)):
         revoke_all_sessions(db, user_id)  # privilege change takes effect immediately
-    db.commit()
     changes = {k: str(v) for k, v in values.items()}
     if before:
         changes["previous_role"] = before.role
     meta.audit("admin.user_updated", "success", action="user:update", resource_id=str(user_id), details=changes)
+    db.commit()
     return db.get(User, user_id)
 
 
 def _get_target(db: Session, meta: RequestMeta, user_id: uuid.UUID) -> User:
-    user = db.execute(select(User).where(User.id == user_id, user_visibility(meta.auth))).scalar_one_or_none()
+    vis = user_visibility(meta.auth)
+    user = db.execute(select(User).where(User.id == user_id, vis)).scalar_one_or_none()
     if user is None:
-        raise ServiceError(404, "Recurso no encontrado")
+        raise explain_miss(db, meta, User, user_id, vis, [])
     return user
 
 
 def admin_revoke_sessions(db: Session, meta: RequestMeta, user_id: uuid.UUID) -> None:
     _get_target(db, meta, user_id)
     revoke_all_sessions(db, user_id)
-    db.commit()
-    meta.audit("admin.sessions_revoked", "success", action="user:revoke_sessions", resource_id=str(user_id))
+    db.commit()  # incident response is never blocked by the audit writer
+    meta.audit_best_effort("admin.sessions_revoked", "success", action="user:revoke_sessions",
+                           resource_id=str(user_id))
 
 
 def admin_unlock(db: Session, meta: RequestMeta, user_id: uuid.UUID) -> None:
     _get_target(db, meta, user_id)
     db.execute(update(User).where(User.id == user_id).values(locked_until=None, failed_login_count=0))
-    db.commit()
     meta.audit("admin.user_unlocked", "success", action="user:unlock", resource_id=str(user_id))
+    db.commit()
 
 
 def list_departments(db: Session) -> list[Department]:
@@ -104,9 +106,10 @@ def create_department(db: Session, meta: RequestMeta, name: str) -> Department:
     dep = Department(name=name)
     db.add(dep)
     try:
-        db.commit()
+        db.flush()
     except IntegrityError:
         db.rollback()
         raise ServiceError(409, "El departamento ya existe") from None
     meta.audit("admin.department_created", "success", action="department:create", resource_id=str(dep.id))
+    db.commit()
     return dep

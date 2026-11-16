@@ -18,6 +18,7 @@ from_file() {  # from_file VAR path : export VAR from file unless already set
 from_file JWT_PRIVATE_KEY "$SECRETS_DIR/jwt_private.pem"
 from_file JWT_PUBLIC_KEY "$SECRETS_DIR/jwt_public.pem"
 from_file MFA_ENCRYPTION_KEY "$SECRETS_DIR/mfa_encryption_key"
+from_file AUDIT_SIGNING_KEY "$SECRETS_DIR/audit_signing_key.pem"
 if [ -z "${DATABASE_URL:-}" ] && [ -r "$SECRETS_DIR/db_app_password" ]; then
   export DATABASE_URL="postgresql+psycopg://secureid_app:$(cat "$SECRETS_DIR/db_app_password")@${DB_HOST}:${DB_PORT}/${DB_NAME}"
 fi
@@ -36,7 +37,8 @@ case "${1:-serve}" in
       --no-server-header --no-proxy-headers --no-date-header --workers "${WEB_CONCURRENCY:-2}" ;;
   migrate)
     alembic upgrade head
-    if [ "${SEED_DEMO_DATA:-true}" = "true" ]; then SECRETS_DIR="$ADMIN_SECRETS_DIR" python scripts/seed.py; fi ;;
+    # lab: seeds synthetic accounts if SEED_DEMO_DATA=true · hardened: never seeds and disables leftovers
+    SECRETS_DIR="$ADMIN_SECRETS_DIR" python scripts/seed.py ;;
   test)
     python scripts/prepare_test_db.py
     set -a; . /tmp/test.env; set +a

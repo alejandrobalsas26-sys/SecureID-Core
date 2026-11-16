@@ -22,6 +22,9 @@ export REDIS_URL="redis://:$(cat "$SEC/redis_password")@127.0.0.1:$RPORT/0"
 export JWT_PRIVATE_KEY_FILE="$SEC/jwt_private.pem"
 export JWT_PUBLIC_KEY_FILE="$SEC/jwt_public.pem"
 export MFA_ENCRYPTION_KEY_FILE="$SEC/mfa_encryption_key"
+export AUDIT_SIGNING_KEY_FILE="$SEC/audit_signing_key.pem"
+export AUDIT_ANCHOR_PATH="$DEV/anchor/audit-anchors.jsonl"
+export PUBLIC_BASE_URL="http://127.0.0.1:8000"
 export COOKIE_SECURE=false
 export MAIL_BACKEND=memory
 export SECRETS_DIR="$SEC"
@@ -64,6 +67,7 @@ case "${1:-}" in
   env) write_env; cat "$DEV/env" ;;
   test) cd "$ROOT" && env SECRETS_DIR="$SEC" ADMIN_SECRETS_DIR="$SEC" DB_HOST=127.0.0.1 DB_PORT="$PGPORT" \
           REDIS_HOST=127.0.0.1 REDIS_PORT="$RPORT" MAIL_BACKEND=memory COOKIE_SECURE=false \
+          AUDIT_ANCHOR_PATH="$DEV/anchor-test/audit-anchors.jsonl" \
           sh scripts/entrypoint.sh test "${@:2}" ;;
   serve) . "$DEV/env"; cd "$ROOT" && "$PY" -m uvicorn app.main:create_app --factory --host 127.0.0.1 --port 8000 --no-server-header --no-proxy-headers ;;
   *) echo "uso: $0 up|down|test|serve|env"; exit 1 ;;

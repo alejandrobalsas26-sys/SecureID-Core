@@ -54,21 +54,34 @@ def _actor(user: User) -> dict:
 
 
 # ------------------------------------------------------------- registration --
-def register(db: Session, meta: RequestMeta, email: str, full_name: str, password: str) -> User:
+@dataclass(frozen=True)
+class RegistrationOutcome:
+    email: str
+    created: bool
+
+
+def register(db: Session, meta: RequestMeta, email: str, full_name: str, password: str) -> RegistrationOutcome:
+    """SEC-07: the caller answers 202 with the same body whether or not the address exists.
+    Argon2 runs in both branches and both branches send an e-mail (in background), so
+    status, body and timing do not reveal registered addresses."""
     violation = passwords.password_policy_violation(password, email)
     if violation:
         raise ServiceError(422, violation)
-    user = User(email=email, full_name=full_name, password_hash=passwords.hash_password(password), role="employee")
+    pw_hash = passwords.hash_password(password)
+    if db.execute(select(User.id).where(User.email == email)).first() is not None:
+        meta.audit_best_effort("auth.register_duplicate", "info", details={"attempted_email": email[:254]})
+        return RegistrationOutcome(email, created=False)
+    user = User(email=email, full_name=full_name, password_hash=pw_hash, role="employee")
     db.add(user)
     try:
         db.flush()
-    except IntegrityError:
+    except IntegrityError:  # concurrent registration of the same address
         db.rollback()
-        meta.audit("auth.register_failed", "failure", reason="duplicate_email")
-        raise ServiceError(409, "No se pudo completar el registro") from None
+        meta.audit_best_effort("auth.register_duplicate", "info", details={"attempted_email": email[:254]})
+        return RegistrationOutcome(email, created=False)
+    meta.audit("auth.register", "success", **_actor(user))  # before commit (fail-closed)
     db.commit()
-    meta.audit("auth.register", "success", **_actor(user))
-    return user
+    return RegistrationOutcome(email, created=True)
 
 
 # -------------------------------------------------------------------- tokens --
@@ -88,9 +101,9 @@ def _register_failure(db: Session, meta: RequestMeta, user: User, reason: str) -
         user.failed_login_count = 0
         locked = True
     db.commit()
-    meta.audit("auth.login_failed", "failure", reason=reason, **_actor(user))
+    meta.audit_best_effort("auth.login_failed", "failure", reason=reason, **_actor(user))
     if locked:
-        meta.audit("auth.account_locked", "info", reason=f"threshold={s.LOCKOUT_THRESHOLD}", **_actor(user),
+        meta.audit_best_effort("auth.account_locked", "info", reason=f"threshold={s.LOCKOUT_THRESHOLD}", **_actor(user),
                    details={"locked_seconds": s.LOCKOUT_SECONDS})
 
 
@@ -101,20 +114,21 @@ def login(db: Session, meta: RequestMeta, email: str, password: str) -> LoginRes
     if user is not None and user.locked_until and user.locked_until > _now():
         passwords.verify_password(None, password)  # equalise timing
         db.commit()
-        meta.audit("auth.login_failed", "failure", reason="account_locked", **_actor(user))
+        meta.audit_best_effort("auth.login_failed", "failure", reason="account_locked", **_actor(user))
         raise ServiceError(401, INVALID_CREDENTIALS)
 
     ok = passwords.verify_password(user.password_hash if user else None, password)
     if user is None:
         db.commit()
-        meta.audit("auth.login_failed", "failure", reason="unknown_user", details={"attempted_email": email[:254]})
+        meta.audit_best_effort("auth.login_failed", "failure", reason="unknown_user",
+                               details={"attempted_email": email[:254]})
         raise ServiceError(401, INVALID_CREDENTIALS)
     if not ok:
         _register_failure(db, meta, user, "bad_password")
         raise ServiceError(401, INVALID_CREDENTIALS)
     if not user.is_active:
         db.commit()
-        meta.audit("auth.login_failed", "failure", reason="account_disabled", **_actor(user))
+        meta.audit_best_effort("auth.login_failed", "failure", reason="account_disabled", **_actor(user))
         raise ServiceError(401, INVALID_CREDENTIALS)
 
     user.failed_login_count = 0
@@ -123,13 +137,13 @@ def login(db: Session, meta: RequestMeta, email: str, password: str) -> LoginRes
         user.password_hash = passwords.hash_password(password)
 
     if user.mfa_enabled:
-        db.commit()
         meta.audit("auth.mfa_challenge_issued", "info", **_actor(user))
+        db.commit()
         return LoginResult(mfa_token=issue_mfa_challenge(user.id))
 
     tokens = _issue(db, user, ("pwd",))
+    meta.audit("auth.login_success", "success", **_actor(user), details={"amr": "pwd"})  # before commit
     db.commit()
-    meta.audit("auth.login_success", "success", **_actor(user), details={"amr": "pwd"})
     return LoginResult(tokens=tokens)
 
 
@@ -137,14 +151,14 @@ def verify_mfa(db: Session, meta: RequestMeta, mfa_token: str, code: str) -> Iss
     try:
         claims = decode_token(mfa_token, expected_typ="mfa")
     except TokenError as exc:
-        meta.audit("auth.mfa_failed", "failure", reason=f"challenge:{exc}"[:255])
+        meta.audit_best_effort("auth.mfa_failed", "failure", reason=f"challenge:{exc}"[:255])
         raise ServiceError(401, INVALID_CREDENTIALS) from None
     user = db.execute(select(User).where(User.id == claims.sub).with_for_update()).scalar_one_or_none()
     if (user is None or not user.is_active or not user.mfa_enabled or not user.mfa_secret_enc
             or revoked_by_cutoff(claims, user.tokens_valid_after)
             or (user.locked_until and user.locked_until > _now())):
         db.commit()
-        meta.audit("auth.mfa_failed", "failure", actor_id=claims.sub, reason="ineligible_account")
+        meta.audit_best_effort("auth.mfa_failed", "failure", actor_id=claims.sub, reason="ineligible_account")
         raise ServiceError(401, INVALID_CREDENTIALS)
 
     step = totp.matching_step(totp.decrypt_secret(user.mfa_secret_enc, user.id), code)
@@ -153,13 +167,13 @@ def verify_mfa(db: Session, meta: RequestMeta, mfa_token: str, code: str) -> Iss
         raise ServiceError(401, INVALID_CREDENTIALS)
     if not claim_totp_step(str(user.id), step):
         db.commit()
-        meta.audit("auth.mfa_failed", "failure", reason="totp_replay", **_actor(user))
+        meta.audit_best_effort("auth.mfa_failed", "failure", reason="totp_replay", **_actor(user))
         raise ServiceError(401, INVALID_CREDENTIALS)
 
     user.failed_login_count = 0
     tokens = _issue(db, user, ("pwd", "mfa"))
-    db.commit()
     meta.audit("auth.login_success", "success", **_actor(user), details={"amr": "pwd+mfa"})
+    db.commit()
     return tokens
 
 
@@ -170,7 +184,7 @@ def refresh(db: Session, meta: RequestMeta, refresh_token: str | None) -> Issued
     try:
         claims = decode_token(refresh_token, expected_typ="refresh")
     except TokenError as exc:
-        meta.audit("auth.refresh_failed", "failure", reason=str(exc)[:255])
+        meta.audit_best_effort("auth.refresh_failed", "failure", reason=str(exc)[:255])
         raise ServiceError(401, "No autenticado") from None
 
     row = db.execute(
@@ -178,7 +192,7 @@ def refresh(db: Session, meta: RequestMeta, refresh_token: str | None) -> Issued
     ).scalar_one_or_none()
     user = db.get(User, claims.sub)
     if row is None or user is None or row.user_id != user.id:
-        meta.audit("auth.refresh_failed", "failure", actor_id=claims.sub, reason="unknown_token")
+        meta.audit_best_effort("auth.refresh_failed", "failure", actor_id=claims.sub, reason="unknown_token")
         raise ServiceError(401, "No autenticado")
 
     if row.used_at is not None and row.revoked_at is None:
@@ -186,22 +200,22 @@ def refresh(db: Session, meta: RequestMeta, refresh_token: str | None) -> Issued
         db.execute(update(RefreshToken).where(RefreshToken.family_id == row.family_id,
                                               RefreshToken.revoked_at.is_(None)).values(revoked_at=_now()))
         db.commit()
-        meta.audit("auth.refresh_reuse_detected", "denied", **_actor(user),
+        meta.audit_best_effort("auth.refresh_reuse_detected", "denied", **_actor(user),
                    details={"family": str(row.family_id)})
         raise ServiceError(401, "No autenticado")
     if row.revoked_at is not None or row.used_at is not None or row.expires_at <= _now():
-        meta.audit("auth.refresh_failed", "failure", **_actor(user), reason="revoked_or_expired")
+        meta.audit_best_effort("auth.refresh_failed", "failure", **_actor(user), reason="revoked_or_expired")
         raise ServiceError(401, "No autenticado")
     if not user.is_active or revoked_by_cutoff(claims, user.tokens_valid_after):
         row.revoked_at = _now()
         db.commit()
-        meta.audit("auth.refresh_failed", "failure", **_actor(user), reason="account_disabled_or_cutoff")
+        meta.audit_best_effort("auth.refresh_failed", "failure", **_actor(user), reason="account_disabled_or_cutoff")
         raise ServiceError(401, "No autenticado")
 
     row.used_at = _now()
     tokens = _issue(db, user, claims.amr, family_id=row.family_id)
-    db.commit()
     meta.audit("auth.refresh_success", "success", **_actor(user))
+    db.commit()
     return tokens
 
 
@@ -217,8 +231,8 @@ def logout(db: Session, meta: RequestMeta, refresh_token: str | None) -> None:
         return
     db.execute(update(RefreshToken).where(RefreshToken.family_id == row.family_id,
                                           RefreshToken.revoked_at.is_(None)).values(revoked_at=_now()))
-    db.commit()
-    meta.audit("auth.logout", "success", actor_id=claims.sub)
+    db.commit()  # revocation is never blocked by the audit writer
+    meta.audit_best_effort("auth.logout", "success", actor_id=claims.sub)
 
 
 def revoke_all_sessions(db: Session, user_id: uuid.UUID) -> None:
@@ -238,6 +252,7 @@ def request_password_reset(db: Session, meta: RequestMeta, email: str) -> tuple[
     s = get_settings()
     user = db.execute(select(User).where(User.email == email)).scalar_one_or_none()
     if user is None or not user.is_active:
+        # strict in BOTH branches so an audit outage cannot become an enumeration oracle
         meta.audit("auth.password_reset_requested", "info", reason="unknown_or_inactive",
                    details={"attempted_email": email[:254]})
         return None
@@ -246,8 +261,8 @@ def request_password_reset(db: Session, meta: RequestMeta, email: str) -> tuple[
     raw = secrets.token_urlsafe(32)
     db.add(PasswordResetToken(user_id=user.id, token_hash=_sha256(raw),
                               expires_at=_now() + timedelta(seconds=s.RESET_TOKEN_TTL_SECONDS)))
-    db.commit()
     meta.audit("auth.password_reset_requested", "success", **_actor(user))
+    db.commit()
     minutes = s.RESET_TOKEN_TTL_SECONDS // 60
     body = (f"Se solicitó restablecer su contraseña de SecureID Core.\n\n"
             f"Token (válido {minutes} min, un solo uso): {raw}\n"
@@ -263,7 +278,7 @@ def confirm_password_reset(db: Session, meta: RequestMeta, token: str, new_passw
                                          PasswordResetToken.expires_at > _now()).with_for_update()
     ).scalar_one_or_none()
     if row is None:
-        meta.audit("auth.password_reset_failed", "failure", reason="invalid_or_expired_token")
+        meta.audit_best_effort("auth.password_reset_failed", "failure", reason="invalid_or_expired_token")
         raise ServiceError(400, "Token inválido o expirado")
     user = db.get(User, row.user_id)
     if user is None or not user.is_active:
@@ -277,8 +292,8 @@ def confirm_password_reset(db: Session, meta: RequestMeta, token: str, new_passw
     user.failed_login_count = 0
     user.locked_until = None
     revoke_all_sessions(db, user.id)
-    db.commit()
     meta.audit("auth.password_reset_completed", "success", **_actor(user))
+    db.commit()
 
 
 def change_password(db: Session, meta: RequestMeta, user_id: uuid.UUID, current: str, new: str) -> None:
@@ -294,8 +309,8 @@ def change_password(db: Session, meta: RequestMeta, user_id: uuid.UUID, current:
     user.password_hash = passwords.hash_password(new)
     user.password_changed_at = _now()
     revoke_all_sessions(db, user.id)
-    db.commit()
     meta.audit("auth.password_changed", "success", **_actor(user))
+    db.commit()
 
 
 # ---------------------------------------------------------------- MFA enrol --
@@ -305,8 +320,8 @@ def mfa_enroll(db: Session, meta: RequestMeta, user_id: uuid.UUID) -> tuple[str,
         raise ServiceError(409, "MFA ya está habilitado para esta cuenta")
     secret = totp.new_secret()
     user.mfa_pending_secret_enc = totp.encrypt_secret(secret, user.id)
-    db.commit()
     meta.audit("auth.mfa_enrollment_started", "info")
+    db.commit()
     return secret, totp.provisioning_uri(secret, user.email)
 
 
@@ -317,10 +332,10 @@ def mfa_confirm(db: Session, meta: RequestMeta, user_id: uuid.UUID, code: str) -
     secret = totp.decrypt_secret(user.mfa_pending_secret_enc, user.id)
     step = totp.matching_step(secret, code)
     if step is None or not claim_totp_step(str(user.id), step):
-        meta.audit("auth.mfa_enrollment_failed", "failure", reason="bad_totp")
+        meta.audit_best_effort("auth.mfa_enrollment_failed", "failure", reason="bad_totp")
         raise ServiceError(400, "Código TOTP inválido")
     user.mfa_secret_enc = user.mfa_pending_secret_enc
     user.mfa_pending_secret_enc = None
     user.mfa_enabled = True
-    db.commit()
     meta.audit("auth.mfa_enabled", "success")
+    db.commit()

@@ -35,3 +35,17 @@ class AuditLog(Base):
     request_id: Mapped[str | None] = mapped_column(String(64))
     prev_hash: Mapped[str] = mapped_column(String(64), nullable=False)
     row_hash: Mapped[str] = mapped_column(Text, nullable=False, unique=True)
+
+
+class AuditCheckpoint(Base):
+    """Signed (Ed25519) checkpoint of the audit chain head. INSERT-only like audit_log."""
+
+    __tablename__ = "audit_checkpoints"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    last_audit_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    last_row_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    prev_checkpoint_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    created_at_text: Mapped[str] = mapped_column(String(40), nullable=False)  # exact signed value
+    key_id: Mapped[str] = mapped_column(String(16), nullable=False)
+    signature: Mapped[str] = mapped_column(Text, nullable=False, unique=True)

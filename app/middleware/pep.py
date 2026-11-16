@@ -26,7 +26,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.routing import Route
 from starlette.types import Receive, Scope, Send
 
-from app.audit.service import AuditEvent, record
+from app.audit.service import AuditEvent, AuditWriteError, record, record_best_effort
 from app.auth.tokens import TokenClaims, TokenError, decode_token, revoked_by_cutoff
 from app.core import clock
 from app.core.config import get_settings
@@ -66,6 +66,20 @@ def _load_subject(user_id: uuid.UUID) -> tuple[Subject | None, datetime | None, 
         db.close()
 
 
+def _origin_allowed(scope: Scope) -> bool:
+    """CSRF defence for cookie-authenticated endpoints (OWASP: verify origin with standard headers).
+
+    * Origin present → must be one of the configured trusted origins.
+    * Origin absent  → reject only if the browser declares a cross-site request
+      (Sec-Fetch-Site); non-browser clients (curl, Burp, scripts) send neither.
+    SameSite=Strict on the cookie remains the first layer.
+    """
+    origin = header(scope, b"origin")
+    if origin is not None:
+        return origin.strip().lower() in get_settings().trusted_origins
+    return (header(scope, b"sec-fetch-site") or "").lower() not in {"cross-site"}
+
+
 class PEPMiddleware:
     def __init__(self, app) -> None:
         self.app = app
@@ -94,8 +108,15 @@ class PEPMiddleware:
             if name in PUBLIC_SYSTEM_ROUTES and get_settings().ENABLE_DOCS and isinstance(route, Route):
                 await self.app(scope, receive, send)
                 return
-            await self._audit(AuditEvent("authz.denied", "denied", reason="unregistered_route", **base_event))
+            await self._deny_audit(AuditEvent("authz.denied", "denied", reason="unregistered_route", **base_event))
             await send_json(send, 403, {"detail": "Acceso denegado"})
+            return
+
+        if policy.cookie_auth and not _origin_allowed(scope):
+            await self._deny_audit(AuditEvent("authz.csrf_blocked", "denied", reason="untrusted_origin",
+                                              details={"origin": (header(scope, b"origin") or "-")[:200]},
+                                              **base_event))
+            await send_json(send, 403, {"detail": "Origen no permitido"})
             return
 
         if policy.public:
@@ -106,23 +127,23 @@ class PEPMiddleware:
         authz = header(scope, b"authorization") or ""
         scheme, _, token = authz.partition(" ")
         if scheme.lower() != "bearer" or not token.strip():
-            await self._audit(AuditEvent("authz.denied", "denied", action=policy.action.value,
-                                         reason="missing_token", **base_event))
+            await self._deny_audit(AuditEvent("authz.denied", "denied", action=policy.action.value,
+                                              reason="missing_token", **base_event))
             await self._unauthorized(send)
             return
         try:
             claims = decode_token(token.strip(), expected_typ="access")
         except TokenError as exc:
-            await self._audit(AuditEvent("auth.token_rejected", "denied", action=policy.action.value,
-                                         reason=str(exc)[:255], **base_event))
+            await self._deny_audit(AuditEvent("auth.token_rejected", "denied", action=policy.action.value,
+                                              reason=str(exc)[:255], **base_event))
             await self._unauthorized(send)
             return
 
         subject, tva, active = await run_in_threadpool(_load_subject, claims.sub)
         if subject is None or not active or tva is None or revoked_by_cutoff(claims, tva):
             reason = "unknown_subject" if subject is None else ("account_disabled" if not active else "token_revoked")
-            await self._audit(AuditEvent("auth.token_rejected", "denied", actor_id=claims.sub,
-                                         action=policy.action.value, reason=reason, **base_event))
+            await self._deny_audit(AuditEvent("auth.token_rejected", "denied", actor_id=claims.sub,
+                                              action=policy.action.value, reason=reason, **base_event))
             await self._unauthorized(send)
             return
 
@@ -134,7 +155,7 @@ class PEPMiddleware:
 
         if not decision.allow:
             event_type = "authz.privilege_escalation_attempt" if decision.escalation_attempt else "authz.denied"
-            await self._audit(AuditEvent(
+            await self._deny_audit(AuditEvent(
                 event_type, "denied", action=decision.action,
                 resource_id=str(resource_id) if resource_id else None,
                 reason=f"{decision.rule}:{decision.reason}" if decision.rule else decision.reason,
@@ -144,16 +165,25 @@ class PEPMiddleware:
             return
 
         st["auth"] = AuthContext(subject=subject, decision=decision, claims=claims)
-        await self._audit(AuditEvent(
-            "authz.allowed", "success", action=decision.action,
-            resource_id=str(resource_id) if resource_id else None,
-            reason=f"scope={decision.scope.value}", **actor, **base_event,
-        ))
+        try:  # SEC-02 fail-closed: no audit trail ⇒ the endpoint never runs
+            await run_in_threadpool(record, AuditEvent(
+                "authz.allowed", "success", action=decision.action,
+                resource_id=str(resource_id) if resource_id else None,
+                reason=f"scope={decision.scope.value}", **actor, **base_event,
+            ))
+        except AuditWriteError:
+            if policy.audit_fail_open:  # revocations reduce access: let them through, failure already reported
+                await self.app(scope, receive, send)
+                return
+            await send_json(send, 503, {"detail": "Servicio temporalmente no disponible (auditoría)"},
+                            [(b"retry-after", b"5")])
+            return
         await self.app(scope, receive, send)
 
     @staticmethod
-    async def _audit(ev: AuditEvent) -> None:
-        await run_in_threadpool(record, ev)
+    async def _deny_audit(ev: AuditEvent) -> None:
+        # The request is refused anyway; a lost denial event is reported (CRITICAL + metric).
+        await run_in_threadpool(record_best_effort, ev)
 
     @staticmethod
     async def _unauthorized(send: Send) -> None:

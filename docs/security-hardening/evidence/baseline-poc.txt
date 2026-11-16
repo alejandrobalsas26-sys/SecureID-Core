@@ -1,0 +1,9 @@
+Baseline PoC runs (commit e62bbd6, file: baseline_pocs.py, BD aislada secureid_test)
+
+Run 1 (first DB-outage simulation raised at session creation -> 500; PoC refined to fail at execute()):
+  median existing-foreign=9.99ms random=6.45ms ratio=1.55
+Run 2:  7 passed  | median existing-foreign=13.31ms random=10.68ms ratio=1.25
+Run 3:  6 passed, 1 failed (test_poc_sec04_idor_existence_timing_oracle: ratio below 1.15 threshold)
+
+Conclusion: SEC-02, SEC-03, SEC-05, SEC-06(cross-origin accepted), SEC-07 x2 reproduced deterministically.
+SEC-04 timing oracle reproduced in 2 of 3 runs (noisy side channel; classified as design weakness, not deterministic).

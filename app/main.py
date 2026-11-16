@@ -2,6 +2,8 @@
 SecurityHeaders → RequestContext → RateLimit → PEP → router."""
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
+
 from fastapi import FastAPI
 
 from app.api import admin, audit, auth, expenses, health, users
@@ -14,11 +16,25 @@ from app.middleware.ratelimit import RateLimitMiddleware
 from app.policies.registry import validate_routes
 
 
+@asynccontextmanager
+async def _lifespan(app: FastAPI):
+    settings = get_settings()
+    if settings.DEPLOYMENT_PROFILE == "hardened":
+        # SEC-08 guard: refuse to serve while synthetic lab accounts are still enabled.
+        from app.core.demo import active_demo_accounts
+        from app.db.session import get_sessionmaker
+        with get_sessionmaker()() as db:
+            if active_demo_accounts(db):
+                raise RuntimeError("Perfil hardened con cuentas demo activas: ejecute `migrate` (las desactiva)")
+    yield
+
+
 def create_app() -> FastAPI:
     settings = get_settings()
     configure_logging(settings.LOG_LEVEL)
     docs = settings.ENABLE_DOCS
     app = FastAPI(
+        lifespan=_lifespan,
         title=settings.APP_NAME,
         version="1.0.0",
         description="API de identidad y control de acceso (RBAC + ABAC, PDP/PEP, audit log inmutable).",

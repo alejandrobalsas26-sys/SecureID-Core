@@ -13,7 +13,7 @@ import logging
 from starlette.concurrency import run_in_threadpool
 from starlette.types import Message, Receive, Scope, Send
 
-from app.audit.service import AuditEvent, record
+from app.audit.service import AuditEvent, record_best_effort
 from app.auth.ratelimit import RateLimitUnavailable, hit
 from app.core.config import get_settings
 from app.middleware.common import resolve_route, send_json, state
@@ -23,11 +23,23 @@ log = logging.getLogger("secureid.ratelimit")
 MAX_BODY = 16 * 1024
 
 
+def normalize_email(raw: str) -> str:
+    """Same normalisation the endpoint applies (email-validator: IDNA/NFKC domain, then lower-case),
+    so Unicode/case variants of one address share ONE rate-limit bucket (SEC-07)."""
+    candidate = raw.strip()
+    try:
+        from email_validator import EmailNotValidError, validate_email
+        candidate = validate_email(candidate, check_deliverability=False).normalized
+    except (EmailNotValidError, ValueError, TypeError):
+        pass  # invalid addresses are rejected by the endpoint; still bucket the raw value
+    return candidate.lower()
+
+
 def _identity(bucket: str, body: dict) -> str | None:
     if not isinstance(body, dict):
         return None
     if bucket in ("login", "reset") and isinstance(body.get("email"), str):
-        return "email:" + body["email"].strip().lower()
+        return "email:" + normalize_email(body["email"])
     if bucket == "reset" and isinstance(body.get("token"), str):
         return "token:" + hashlib.sha256(body["token"].encode()).hexdigest()
     if bucket == "mfa" and isinstance(body.get("mfa_token"), str):
@@ -90,7 +102,7 @@ class RateLimitMiddleware:
         if blocked:
             retry = max(r.retry_after for r in blocked)
             await run_in_threadpool(
-                record,
+                record_best_effort,
                 AuditEvent(
                     event_type="auth.rate_limited",
                     outcome="denied",
