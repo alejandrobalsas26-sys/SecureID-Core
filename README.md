@@ -1,0 +1,132 @@
+# SecureID Core
+
+API REST de identidad empresarial y control de acceso: **Argon2id · MFA TOTP · JWT RS256 · RBAC + ABAC con PDP/PEP · audit log inmutable**.
+Proyecto semestral de ciberseguridad (UTP) preparado para despliegue reproducible y auditoría cruzada Red/Blue Team.
+
+```
+FastAPI · SQLAlchemy 2 · Alembic · PostgreSQL 16 · Redis 7 · Docker Compose · pytest
+```
+
+## Índice de documentación
+
+| Fase | Documento |
+|---|---|
+| 1 · Arquitectura | [`docs/architecture/architecture.md`](docs/architecture/architecture.md) (componentes, flujos, BD, despliegue, secretos) |
+| 1 · Matriz RBAC + ABAC | [`docs/security-policy/access-control-model.md`](docs/security-policy/access-control-model.md) |
+| 1 · Política de seguridad | [`docs/security-policy/security-policy.md`](docs/security-policy/security-policy.md) |
+| 1 · STRIDE | [`docs/threat-model/stride.md`](docs/threat-model/stride.md) |
+| 2 · Endpoints (generado) | [`docs/architecture/endpoints.md`](docs/architecture/endpoints.md) |
+| 3 · Metodología de pentest | [`docs/audit/pentest-methodology.md`](docs/audit/pentest-methodology.md) · [`burp-templates.md`](docs/audit/burp-templates.md) · [`vulnerability-report-template.md`](docs/audit/vulnerability-report-template.md) |
+| 4 · Remediación y defensa | [`docs/audit/remediation-workflow.md`](docs/audit/remediation-workflow.md) · [`docs/presentation/defense-outline.md`](docs/presentation/defense-outline.md) |
+| Trazabilidad | [`docs/requirements/traceability.md`](docs/requirements/traceability.md) · [`PROGRESS.md`](PROGRESS.md) |
+
+## 1. Instalación en Ubuntu Server 22.04 LTS
+
+```bash
+# Docker Engine + plugin Compose (repositorio oficial de Docker)
+sudo apt-get update && sudo apt-get install -y ca-certificates curl git
+sudo install -m 0755 -d /etc/apt/keyrings
+sudo curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
+echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu $(. /etc/os-release && echo $VERSION_CODENAME) stable" \
+  | sudo tee /etc/apt/sources.list.d/docker.list >/dev/null
+sudo apt-get update && sudo apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+sudo usermod -aG docker $USER && newgrp docker
+docker compose version          # requiere Compose v2.20+
+```
+
+## 2. Despliegue (un solo comando)
+
+```bash
+git clone <repo> secureid-core && cd secureid-core
+docker compose up -d --build
+```
+
+No hace falta `.env`: en el primer arranque el servicio `init` genera la clave RSA-3072 del JWT, la clave AES-256 de MFA y
+contraseñas aleatorias de PostgreSQL/Redis en volúmenes Docker; el entrypoint las exporta como **variables de entorno** de la app.
+Para personalizar (puerto, red permitida, horario ABAC…) copie `.env.example` a `.env`.
+
+```bash
+docker compose ps                                  # init/migrate: exited (0); db, redis, app: healthy
+curl -s http://127.0.0.1:8000/health/ready         # {"status":"ready","checks":{"database":true,"redis":true}}
+# Credenciales SINTÉTICAS generadas al primer arranque (una por rol + empleados extra):
+docker compose run --rm --no-deps --entrypoint cat migrate /run/secureid-admin/demo_credentials.txt
+```
+
+| URL | Uso |
+|---|---|
+| `http://<IP-VM>:8000/docs` | Swagger UI (OpenAPI) |
+| `http://127.0.0.1:8025` | Mailpit: buzón donde llegan los correos de restablecimiento (solo desde la VM) |
+
+Reinicio limpio (borra datos **y** secretos): `docker compose down -v && docker compose up -d --build`.
+
+## 3. Uso rápido
+
+```bash
+B=http://127.0.0.1:8000
+TOKEN=$(curl -s $B/api/v1/auth/login -H 'Content-Type: application/json' \
+  -d '{"email":"ana.finanzas@secureid.lab","password":"<de demo_credentials.txt>"}' | python3 -c 'import sys,json;print(json.load(sys.stdin)["access_token"])')
+curl -s $B/api/v1/users/me -H "Authorization: Bearer $TOKEN"
+curl -s -X POST $B/api/v1/expenses -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"description":"Taxi aeropuerto","amount":"18.50"}'
+```
+
+Cuentas `admin` y `auditor`: la regla **MFA-01** exige MFA para sus acciones. Flujo: login → `POST /api/v1/auth/mfa/enroll`
+(escanear `otpauth_uri` con una app TOTP) → `POST /api/v1/auth/mfa/confirm {"code": "..."}` → login de nuevo →
+`POST /api/v1/auth/mfa/verify {"mfa_token": "...", "code": "..."}`.
+Además, por **ABAC-02** solo funcionan desde las redes de `ADMIN_ALLOWED_NETWORKS` (por defecto, la propia VM).
+
+## 4. Pruebas
+
+```bash
+# Suite completa dentro de contenedores (BD aislada `secureid_test`; no toca los datos del despliegue)
+docker compose --profile test run --rm tests
+
+# Smoke test E2E contra el despliegue (solo librería estándar de Python)
+python3 scripts/smoke_test.py --base-url http://127.0.0.1:8000
+docker compose run --rm --no-deps --entrypoint cat migrate /run/secureid-admin/demo_credentials.txt > /tmp/demo.txt
+python3 scripts/smoke_test.py --base-url http://127.0.0.1:8000 --credentials /tmp/demo.txt && rm /tmp/demo.txt
+```
+
+Desarrollo sin Docker (PostgreSQL 16 y Redis 7 instalados localmente):
+```bash
+python3 -m venv .venv && . .venv/bin/activate && pip install -r requirements-dev.txt
+./scripts/dev_stack.sh up      # BD/Redis locales con la misma separación de roles; migra
+./scripts/dev_stack.sh test    # pytest sobre secureid_test
+./scripts/dev_stack.sh serve   # uvicorn en 127.0.0.1:8000
+```
+
+| Carpeta | Qué cubre |
+|---|---|
+| `tests/unit` | PDP (matriz completa 4 roles × 18 acciones, bordes horarios, IP, MFA), JWT, Argon2id, AES-GCM, XFF, registro de rutas |
+| `tests/integration` | Registro, login, refresh, MFA, reset, gastos, auditoría |
+| `tests/security` | IDOR, escalada vertical, ataques JWT, rate limit/lockout, reset, ABAC, sesiones, inmutabilidad del log |
+
+## 5. Estructura
+
+```
+app/
+  api/          routers FastAPI (sin lógica de autorización)
+  auth/         Argon2id, JWT RS256, TOTP, AES-GCM, rate limiter Redis
+  policies/     model.py (RBAC formal) · pdp.py (decisión pura) · registry.py (ruta → acción)
+  middleware/   pep.py (PEP), ratelimit.py, cabeceras y contexto (IP confiable, request-id)
+  services/     lógica de negocio + scoping.py (decisión → predicado SQL)
+  audit/        log encadenado por hash, escritura en transacción propia
+  models/ schemas/ db/ core/
+migrations/     Alembic (incluye trigger de inmutabilidad y GRANTs mínimos)
+docker/         init de roles PostgreSQL
+scripts/        entrypoint, generación de secretos, seed, smoke test, dev stack, generador de docs
+tests/          unit · integration · security
+docs/           fases 1–4
+```
+
+## 6. Decisiones clave
+- **PEP real**: middleware ASGI que resuelve la ruta *antes* del router. Rutas sin política ⇒ la app no arranca; en runtime ⇒ 403.
+- **Anti-IDOR en SQL**: el PDP devuelve un alcance (`own`/`department`/`any`) que el servicio convierte en `WHERE … AND owner_id = :uid`.
+- **Rol desde la BD** en cada petición; revocación inmediata por `tokens_valid_after`.
+- **Refresh rotation** con detección de reuso por familia.
+- **IP del cliente**: `X-Forwarded-For` ignorado salvo desde `TRUSTED_PROXIES`; uvicorn arranca con `--no-proxy-headers`.
+- **FastAPI fijado en 0.136.x**: desde 0.137 las rutas incluidas se registran de forma perezosa (`_IncludedRouter`) y el PEP
+  ya no podría resolverlas antes del router; el arranque fallaría de forma segura (fail-fast) si alguien actualiza sin adaptar el PEP.
+
+## 7. Limitaciones conocidas
+Ver `PROGRESS.md` §Problemas conocidos (TLS en laboratorio, truncado de cola del log, validación de contenedores pendiente en la VM).

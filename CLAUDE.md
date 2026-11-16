@@ -10,7 +10,7 @@ Si este archivo contradice el enunciado, manda el enunciado.
 ## Stack
 | Capa | Elección | Motivo |
 |---|---|---|
-| API | Python 3.12 + FastAPI (endpoints `def` síncronos en threadpool) | Stack aprobado; sync evita mezclar Argon2 (CPU) con event loop |
+| API | Python 3.13 + FastAPI **0.136.3** fijado (endpoints `def` síncronos en threadpool) | Stack aprobado; sync evita mezclar Argon2 (CPU) con event loop. ≥ 0.137 registra rutas de forma perezosa (`_IncludedRouter`) y rompe la resolución previa del PEP |
 | ORM / migraciones | SQLAlchemy 2.0 + Alembic | Consultas parametrizadas, migraciones versionadas |
 | BD | PostgreSQL 16 | Roles y GRANTs para audit INSERT-only, triggers |
 | Caché | Redis 7 | Rate limiting, lockout, anti-replay TOTP |
@@ -34,10 +34,15 @@ Si este archivo contradice el enunciado, manda el enunciado.
 6. **Audit log**: rol de BD `secureid_app` solo tiene `INSERT, SELECT` en `audit_log`; trigger bloquea
    UPDATE/DELETE/TRUNCATE incluso al owner; hash-chain SHA-256 con `pg_advisory_xact_lock`.
    Se escribe en transacción propia (los denegados se registran aunque el negocio haga rollback).
-7. **Secretos**: el contenedor `init` genera llaves y passwords en un volumen en el primer arranque;
-   `scripts/entrypoint.sh` los **exporta como variables de entorno** (`JWT_PRIVATE_KEY`, etc.).
-   También se aceptan por `.env`. Nunca en código ni en git.
+7. **Secretos**: el contenedor `init` genera llaves y passwords en dos volúmenes en el primer arranque:
+   `secrets` (runtime: JWT, MFA, pw app, Redis — lo monta `app`) y `secrets-admin` (superusuario, owner,
+   credenciales demo — solo `db`, `migrate`, `tests`). `scripts/entrypoint.sh` los **exporta como variables de
+   entorno**. Una variable explícita (`.env`) siempre gana. Nunca en código ni en git.
 8. **IP del cliente**: peer TCP; `X-Forwarded-For` solo si el peer está en `TRUSTED_PROXIES`.
+   uvicorn arranca con `--no-proxy-headers` para que no reescriba la IP por su cuenta.
+9. **Tests destructivos aislados**: truncan tablas, por eso corren sobre `secureid_test` (creada por
+   `scripts/prepare_test_db.py`). `tests/conftest.py` aborta si `DATABASE_URL` no termina en `_test`.
+10. **Reloj inyectable** (`app/core/clock.py`): los tests congelan la hora para que ABAC-01 sea determinista.
 
 ## Convenciones
 - Código, identificadores y nombres de archivo en inglés; documentación y mensajes al usuario en español.
@@ -51,18 +56,25 @@ Si este archivo contradice el enunciado, manda el enunciado.
 ```bash
 # Despliegue (VM Ubuntu 22.04)
 docker compose up -d --build
-docker compose exec app cat /run/secureid/demo_credentials.txt   # credenciales de demo generadas
 docker compose --profile test run --rm tests                     # suite completa en contenedor
 
+docker compose run --rm --no-deps --entrypoint cat migrate /run/secureid-admin/demo_credentials.txt
+
 # Desarrollo local sin Docker (Postgres 16 + Redis 7 nativos)
-./scripts/dev_stack.sh up        # levanta PG/Redis locales, genera .env.dev, migra
-./scripts/dev_stack.sh test      # pytest
+./scripts/dev_stack.sh up        # levanta PG/Redis locales (.devstack/), genera secretos, migra
+./scripts/dev_stack.sh test      # mismo flujo que el contenedor de tests (BD secureid_test)
+./scripts/dev_stack.sh serve     # uvicorn 127.0.0.1:8000
 python scripts/smoke_test.py --base-url http://127.0.0.1:8000
 python scripts/gen_endpoint_docs.py > docs/architecture/endpoints.md
 ```
 
 ## Documentación
 Markdown + Mermaid en `docs/`. Español. No afirmar cumplimiento sin evidencia (test o ejecución real).
+
+## Al agregar un endpoint
+1. `name="recurso:accion"` en el decorador. 2. Entrada en `ENDPOINT_POLICIES`. 3. Si es acción nueva: `Action`,
+`PERMISSIONS`, `ACTION_RULES` en `model.py` + fila en `EXPECTED` de `tests/unit/test_pdp.py`.
+4. Predicado de alcance en el servicio. 5. `python scripts/gen_endpoint_docs.py > docs/architecture/endpoints.md`.
 
 ## Limitaciones conocidas
 - En el entorno donde se construyó (sandbox) Docker Hub está bloqueado: la validación `docker compose up`

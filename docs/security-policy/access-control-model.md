@@ -2,7 +2,7 @@
 
 **Fase 1 — Entregables: matriz de control de acceso (4 roles) + especificación RBAC con ≥ 2 reglas ABAC.**
 Implementación: `app/policies/model.py` (permisos), `app/policies/pdp.py` (decisión), `app/policies/registry.py` (ruta → acción).
-Este documento y el código deben coincidir; `tests/unit/test_policy_matrix.py` verifica la matriz celda por celda.
+Este documento y el código deben coincidir; `tests/unit/test_pdp.py::test_policy_matrix_cell` verifica la matriz celda por celda (72 combinaciones rol × acción).
 
 ## 1. Roles
 

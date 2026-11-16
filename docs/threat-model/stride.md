@@ -26,7 +26,7 @@ flowchart LR
 | S-04 | Confusión de algoritmo: HS256 firmado con la clave pública RSA | P1 PEP | Media | Alta | Lista blanca de un solo algoritmo; la clave pública nunca se usa como secreto HMAC | `app/auth/tokens.py` | `test_jwt_attacks.py::test_hs256_with_public_key_rejected` |
 | S-05 | Reuso de refresh token robado | P1 auth, D1 | Media | Alta | Rotación + detección de reuso que revoca la familia; cookie HttpOnly | `app/services/auth_service.py::refresh` | `tests/security/test_sessions.py::test_refresh_reuse_revokes_family` |
 | S-06 | Replay de un código TOTP observado | P1 auth, D2 | Baja | Media | Time-step de un solo uso (`SET NX`) | `app/auth/totp.py` | `test_mfa.py::test_totp_replay_rejected` |
-| S-07 | Suplantar IP permitida vía `X-Forwarded-For` | P1 PEP | Alta | Alta | XFF ignorado salvo peer ∈ `TRUSTED_PROXIES` | `app/core/network.py` | `tests/security/test_abac.py::test_xff_spoofing_ignored` |
+| S-07 | Suplantar IP permitida vía `X-Forwarded-For` | P1 PEP | Alta | Alta | XFF ignorado salvo peer ∈ `TRUSTED_PROXIES`; uvicorn con `--no-proxy-headers` | `app/core/network.py`, `scripts/entrypoint.sh` | `tests/security/test_abac.py::test_xff_spoofing_ignored` |
 
 ## T — Tampering (manipulación)
 
@@ -35,7 +35,7 @@ flowchart LR
 | T-01 | Modificar claims del JWT (`sub`, `role`) | P1 PEP | Alta | Alta | Firma RS256; el rol **no** se toma del token sino de la BD | `app/middleware/pep.py` | `test_jwt_attacks.py::test_modified_payload_rejected` |
 | T-02 | Mass assignment: enviar `role` o `owner_id` en el cuerpo | P1 endpoints | Media | Alta | Esquemas Pydantic `extra="forbid"`; `owner_id` siempre del sujeto | `app/schemas/*.py` | `tests/security/test_vertical_escalation.py::test_register_cannot_set_role`, `test_idor.py::test_cannot_set_owner_on_create` |
 | T-03 | Inyección SQL en filtros | P1 → D1 | Media | Alta | SQLAlchemy con parámetros ligados; sin SQL concatenado | `app/services/*.py` | `tests/security/test_idor.py::test_sql_injection_in_filters` |
-| T-04 | Alterar/borrar registros de auditoría | D1 | Media | Alta | GRANT sin UPDATE/DELETE; trigger; hash-chain | `migrations/versions/0001_initial.py`, `app/audit/service.py` | `tests/security/test_audit_immutability.py` |
+| T-04 | Alterar/borrar registros de auditoría | D1 | Media | Alta | GRANT sin UPDATE/DELETE; trigger; hash-chain | `migrations/versions/0001_initial_schema.py`, `app/audit/service.py` | `tests/security/test_audit_immutability.py` |
 | T-05 | Manipular estado de un gasto ya aprobado | P1 expenses | Media | Media | Predicado `status='submitted'` en update/delete/review | `app/services/expense_service.py` | `tests/integration/test_expenses.py::test_cannot_modify_reviewed` |
 
 ## R — Repudiation (repudio)
@@ -53,7 +53,7 @@ flowchart LR
 | I-01 | IDOR: empleado A lee gasto de B cambiando el UUID | P1 expenses | Alta | Alta | Predicado `owner_id = :uid` en la consulta; 404 indistinguible | `app/services/expense_service.py` | `tests/security/test_idor.py` |
 | I-02 | Enumeración de usuarios en login/reset | P1 auth | Alta | Media | Mensaje y código únicos; hash señuelo; reset siempre 202 | `app/services/auth_service.py` | `test_ratelimit_lockout.py::test_login_no_user_enumeration`, `tests/security/test_password_reset.py::test_reset_no_enumeration` |
 | I-03 | Secretos en logs / errores | P1 | Media | Alta | Logging sin cuerpos ni cabeceras sensibles; handler genérico de 500 | `app/core/logging.py`, `app/core/errors.py` | `test_audit.py::test_no_secrets_in_audit_details` |
-| I-04 | Secreto TOTP legible si se filtra la BD | D1 | Baja | Alta | AES-256-GCM con AAD=user_id | `app/auth/crypto.py` | `tests/unit/test_crypto.py` |
+| I-04 | Secreto TOTP legible si se filtra la BD | D1 | Baja | Alta | AES-256-GCM con AAD=user_id | `app/auth/crypto.py` | `tests/unit/test_crypto_passwords.py::test_totp_secret_encryption_roundtrip_and_aad_binding` |
 | I-05 | Token de reset filtrado en BD | D1 | Baja | Alta | Solo se guarda SHA-256; uso único; 15 min | `app/services/auth_service.py` | `test_password_reset.py::test_token_single_use` |
 | I-06 | Gerente lee gastos de otro departamento | P1 | Media | Media | Predicado `department_id = :dept` | `expense_service.py` | `test_idor.py::test_manager_cannot_read_other_department` |
 
@@ -64,7 +64,7 @@ flowchart LR
 | D-01 | Inundar `/login` para agotar CPU (Argon2 es caro) | P1 | Alta | Media | Rate limit **antes** de verificar el hash | `app/middleware/ratelimit.py` | `test_ratelimit_lockout.py::test_login_rate_limited` |
 | D-02 | Bloqueo malicioso de cuentas ajenas (lockout DoS) | P1 | Media | Media | Lockout temporal (15 min), desbloqueo por admin o reset; documentado como trade-off | `auth_service.py` | `test_ratelimit_lockout.py::test_lockout_expires` |
 | D-03 | Cuerpos o paginación enormes | P1 | Media | Baja | Límites Pydantic (`max_length`), `limit ≤ 100` | `app/schemas/*.py` | `test_expenses.py::test_pagination_bounds` |
-| D-04 | Redis caído desactiva el rate limit | D2 | Baja | Media | Fail-closed (503) en endpoints limitados | `app/auth/ratelimit.py` | `tests/unit/test_ratelimit.py::test_fail_closed` |
+| D-04 | Redis caído desactiva el rate limit | D2 | Baja | Media | Fail-closed (503) en endpoints limitados | `app/auth/ratelimit.py` | `tests/unit/test_infra.py::test_ratelimit_fails_closed` |
 | D-05 | Agotamiento de recursos del host | Compose | Baja | Media | Health checks, `restart: unless-stopped`, límites de memoria | `compose.yaml` | Validación de despliegue (manual en VM) |
 
 ## E — Elevation of Privilege
@@ -72,7 +72,7 @@ flowchart LR
 | ID | Escenario | Componente | P | I | Mitigación (F2) | Implementación | Validación |
 |---|---|---|---|---|---|---|---|
 | E-01 | Empleado invoca `/admin/*` | P1 PEP | Alta | Alta | PEP + PDP deny; evento `authz.privilege_escalation_attempt` | `pep.py`, `pdp.py` | `test_vertical_escalation.py` |
-| E-02 | Endpoint nuevo sin control (punto ciego) | P1 | Media | Alta | Registro obligatorio; la app no arranca si falta una ruta; deny-by-default | `app/policies/registry.py` | `tests/unit/test_registry.py::test_every_route_registered` |
+| E-02 | Endpoint nuevo sin control (punto ciego) | P1 | Media | Alta | Registro obligatorio; la app no arranca si falta una ruta; deny-by-default | `app/policies/registry.py` | `tests/unit/test_infra.py::test_registry_every_route_registered`, `::test_unregistered_route_blocks_startup` |
 | E-03 | Admin lee/borra audit log | P1 | Media | Alta | Solo `auditor` tiene `audit:read` | `model.py` | `test_vertical_escalation.py::test_admin_cannot_read_audit` |
 | E-04 | Gerente aprueba su propio gasto | P1 | Media | Media | Obligación `exclude_own` en SQL | `expense_service.py` | `test_idor.py::test_manager_cannot_approve_own` |
 | E-05 | Admin se auto-asigna `auditor` | P1 | Baja | Alta | Obligación `exclude_self` en `user:update` | `user_service.py` | `test_vertical_escalation.py::test_admin_cannot_modify_self` |
@@ -87,3 +87,4 @@ flowchart LR
 | RR-02 | Enumeración de emails en `/register` | SUP-04 en la política |
 | RR-03 | Lockout DoS dirigido | Trade-off clásico; ventana corta y desbloqueo administrativo |
 | RR-04 | Un superusuario de PostgreSQL puede desactivar el trigger | Se detecta con `/audit/verify` (hash-chain) |
+| RR-05 | Borrar las **últimas** filas del log (truncado de cola) no rompe la cadena | Limitación inherente de un hash-chain sin ancla externa. Mitigación propuesta: exportar periódicamente el último `row_hash` a un sistema externo (SIEM). Comportamiento fijado por `test_audit_immutability.py::test_tail_truncation_is_a_documented_limitation` |

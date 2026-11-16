@@ -1,7 +1,7 @@
 """Formal RBAC model: PA : Role x Action -> Grant | None.
 
 This is the single source of truth for the access control matrix in
-docs/security-policy/access-control-model.md. tests/unit/test_policy_matrix.py
+docs/security-policy/access-control-model.md. tests/unit/test_pdp.py::test_policy_matrix_cell
 asserts every cell.
 """
 from __future__ import annotations
