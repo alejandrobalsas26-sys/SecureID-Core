@@ -1,0 +1,2 @@
+{"events": -1, "mode": "uncached", "probes_6s": "804", "writes_4s": 66, "write_p50_ms": 57.5, "write_p99_ms": 87.0}
+{"events": -1, "mode": "cached", "probes_6s": "41929", "writes_4s": 654, "write_p50_ms": 5.0, "write_p99_ms": 16.5}

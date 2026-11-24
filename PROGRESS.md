@@ -31,6 +31,18 @@ Detalle: `docs/requirements/traceability.md`.
 6. **Verificación real:** despliegue limpio + `scripts/verify_deployment.py` 39/39; suite dentro del contenedor 314 passed.
 7. **Hallazgo durante el ensayo de la demo:** BD caída ⇒ 500 genérico → corregido a 503 (`test_database_outage_is_503_not_500`).
 
+## Hitos de la sesión 3 (remediación final del ancla, 24 nov. 2026) — `05-anchor-recovery.md`
+1. **Línea base `b464c28` reproducida:** ENOSPC a mitad de escritura y crashes reales dejaban el audit bloqueado sin vía
+   de recuperación; `/audit/verify` bloqueaba escritores 15,5 s con 100k eventos; escritura O(n) (35 ms con 100k).
+2. **P1:** intent atómico + truncado al offset base + reparación automática solo de fragmentos (evidencia en
+   `quarantine/` + evento en la cadena); salud basada en estado compartido; lock de sesión del escritor.
+3. **P2:** snapshot REPEATABLE READ fijado tras un lock de sesión breve; liberación garantizada; `lock_timeout`;
+   `/audit/verify` con límite por sujeto + single-flight tras el PEP.
+4. **P3:** `scripts/audit_reconcile.py` (status / quarantine-orphan, dry-run por defecto, evidencia, idempotente ante crash).
+5. **P4:** guardia de escritura O(1) (cola acotada + firma); conteo de líneas en C solo antes de cada append.
+6. **Fase adversarial:** 12/12 mutaciones detectadas; 3 hallazgos nuevos corregidos (readiness como vector de DoS,
+   symlinks en el volumen del ancla, memoria no acotada).
+
 ## Resultados de pruebas (ejecutadas de verdad)
 | Prueba | Resultado |
 |---|---|
@@ -41,9 +53,13 @@ Detalle: `docs/requirements/traceability.md`.
 | PoCs de la línea base tras corregir | 6/7 ya no se reproducen; el 7.º = ventana residual documentada (RR-05) |
 | Transición lab → hardened sobre volúmenes existentes | 10 cuentas demo desactivadas, `/docs` 404, sin pérdida de datos |
 | `pip-audit -r requirements.txt` | Sin vulnerabilidades conocidas (2026-11-16) |
+| **24 nov.** `./scripts/dev_stack.sh test` (nativo) sobre la remediación del ancla | **368 passed**, 0 failed (`evidence/2026-11-24/tests-native.txt`) |
+| **24 nov.** crashes reales (`os._exit`) y 3 procesos concurrentes | recuperación automática o rechazo seguro en todos los puntos; ver `05-anchor-recovery.md` §1–§4 |
+| **24 nov.** benchmarks antes/después | `evidence/2026-11-24/bench.md` |
 
 **No verificado aquí:** imágenes oficiales de Docker Hub (bloqueado), capacidades del nginx oficial, entrega real de
-correo en Mailpit, medición estadística de tiempos en login/reset.
+correo en Mailpit, medición estadística de tiempos en login/reset. De la sesión 3: no se ejecutó dentro de Docker
+(sin Docker en el entorno), ni con ENOSPC de un volumen realmente lleno, ni ante corte de energía real.
 
 ## Trabajo pendiente
 1. **En la VM** (con Docker Hub): fijar `TLS_SANS` y `PUBLIC_BASE_URL` con la IP de la VM en `.env` → `docker compose up -d --build`
@@ -53,10 +69,12 @@ correo en Mailpit, medición estadística de tiempos en login/reset.
 3. Decidir la red de gestión: añadir la IP `/32` de la laptop del equipo a `ADMIN_ALLOWED_NETWORKS` (y valorar quitar el gateway, RR-07).
 4. Fase 3: auditoría contra el equipo emparejado. Entregarle la URL https, una credencial estándar y `ca.crt`.
 5. Fase 4: aplicar fixes con `remediation-workflow.md`; asignar responsables en la agenda de la presentación.
+6. En la VM, ensayar una vez `docker compose exec app /srv/scripts/entrypoint.sh python scripts/audit_reconcile.py status` (no verificado en contenedor).
 
 ## Problemas conocidos / riesgos residuales
 Lista completa y razonada en `docs/security-hardening/README.md` §6 (RR-01…RR-11). Los más relevantes:
 - RR-05: ventana residual del audit (< 10 eventos sin anclar, informada como `unanchored_tail`).
+- RR-12: un huérfano (commit fallido tras `fsync`) deja el audit en 503 hasta que el operador ejecute `audit_reconcile.py` (decisión deliberada; §7 de `05-anchor-recovery.md`).
 - RR-06: root del host puede reescribir el ancla (solución real: replicarla fuera de la VM).
 - RR-07: contenedores del mismo host llegan como el gateway (necesitan igualmente token + MFA).
 - RR-08: refresh concurrente revoca la familia (detección estricta deliberada).

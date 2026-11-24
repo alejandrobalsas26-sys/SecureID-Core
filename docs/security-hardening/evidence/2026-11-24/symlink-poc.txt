@@ -1,0 +1,14 @@
+# AR-06 · symlink plantado en el volumen del ancla (tools/poc_symlink.py)
+# Precondición del atacante: escritura en el volumen audit-anchor (solo la tiene el usuario de la app).
+
+## Antes de O_NOFOLLOW (implementación intermedia de esta ronda; la apertura del ancla en b464c28 también seguía enlaces)
+write: accepted
+victim content now: '{"base_size":0,"created_at":"2026-11-24T20:13:59.795176+00:0'
+=> el archivo víctima fue SOBRESCRITO con el intent.
+
+## Después (versión entregada)
+write: accepted
+victim content now: 'IMPORTANT DATA\n'
+=> el enlace plantado se elimina sin seguirlo; la víctima queda intacta; sin denegación de servicio.
+   Un ancla sustituida por un enlace se trata como manipulación (fail-closed):
+   tests/security/test_audit_anchor_recovery.py::test_planted_symlinks_are_never_followed

@@ -57,6 +57,14 @@ class Settings(BaseSettings):
     # --- Audit tamper evidence (SEC-03) ---
     AUDIT_ANCHOR_PATH: str = "/var/lib/secureid/anchor/audit-anchors.jsonl"
     AUDIT_CHECKPOINT_EVERY: int = Field(default=10, ge=1, le=10_000)
+    # Max wait for the audit advisory lock (writers, readiness, verifier snapshot).
+    AUDIT_LOCK_TIMEOUT_MS: int = Field(default=5000, ge=100, le=60_000)
+    # /audit/verify: per-subject sliding window + one verification in flight cluster-wide.
+    AUDIT_VERIFY_RATE_MAX: int = Field(default=6, ge=1, le=600)
+    AUDIT_VERIFY_RATE_WINDOW_SECONDS: int = Field(default=60, ge=1, le=3600)
+    AUDIT_VERIFY_MAX_SECONDS: int = Field(default=300, ge=10, le=3600)
+    # Readiness memoises the (locked) anchor check per worker: bounded cost under request floods.
+    AUDIT_READY_CACHE_SECONDS: float = Field(default=2.0, ge=0, le=30)
 
     # --- JWT ---
     JWT_ISSUER: str = "secureid-core"

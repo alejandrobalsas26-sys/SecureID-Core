@@ -1,0 +1,2 @@
+{"tree": "baseline", "events": 100000, "verifier": "True 15.456", "writes_during": 16, "p50_ms": 125.3, "p99_ms": 15520.7, "max_ms": 15540.2}
+{"tree": "secureid-core", "events": 100000, "verifier": "True 14.592", "writes_during": 2880, "p50_ms": 9.1, "p99_ms": 21.8, "max_ms": 30.9}

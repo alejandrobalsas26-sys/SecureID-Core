@@ -149,18 +149,18 @@ def test_missing_last_anchor_line_detected():
     assert not rep.valid and rep.checkpoints_verified == 2 and rep.anchors_verified == 1
 
 
-def test_anchor_io_error_rolls_back_checkpoint_and_sticks_readiness(monkeypatch, client):
-    """No checkpoint is committed if its external fsync/append fails."""
+def test_anchor_io_error_rolls_back_checkpoint_and_readiness_tracks_state(monkeypatch, client):
+    """No checkpoint is committed if its external append fails; readiness stays 503 until
+    the shared state is repaired AND verified (not a per-worker timer or sticky flag)."""
     from app.audit import service
     from app.db.session import get_sessionmaker
 
     _events(2)
-    monkeypatch.setattr(service, "_stats", {**service._stats, "anchor_degraded": False})
     original_open = os.open
 
     def no_space(path, *args, **kwargs):
         if path == service.get_settings().AUDIT_ANCHOR_PATH:
-            raise OSError("simulated ENOSPC")
+            raise OSError(28, "simulated ENOSPC")
         return original_open(path, *args, **kwargs)
 
     with monkeypatch.context() as m:
@@ -171,9 +171,16 @@ def test_anchor_io_error_rolls_back_checkpoint_and_sticks_readiness(monkeypatch,
     with get_sessionmaker()() as db:
         assert db.execute(text("SELECT count(*) FROM audit_log")).scalar_one() == 2
         assert db.execute(text("SELECT count(*) FROM audit_checkpoints")).scalar_one() == 0
-    assert service.writer_status(window_s=0)["healthy"] is False
-    assert service.writer_status()["anchor_degraded"] is True
-    assert client.get("/health/ready").status_code == 503
+    assert service.writer_status(window_s=0)["healthy"] is True  # no stale per-worker timer
+    assert service.writer_status()["recent_anchor_failure"] is True
+    ready = client.get("/health/ready")
+    assert ready.status_code == 503 and ready.json()["checks"]["audit_writer"] is False
+    # Disk available again: the next audited write resolves the leftover intent itself.
+    service.record(service.AuditEvent("test.after_recovery", "info"))
+    rep = _verify()
+    assert rep.valid, rep.reason
+    monkeypatch.setattr(service, "_stats", {**service._stats, "last_failure_ts": 0.0})
+    assert client.get("/health/ready").status_code == 200
 
 
 def test_commit_failure_after_fsync_creates_detectable_orphan(monkeypatch):
@@ -184,8 +191,8 @@ def test_commit_failure_after_fsync_creates_detectable_orphan(monkeypatch):
     _events(2)
     real_sessionmaker = get_sessionmaker()
 
-    def fail_commit_session():
-        db = real_sessionmaker()
+    def fail_commit_session(**kw):
+        db = real_sessionmaker(**kw)
 
         def fail_commit():
             raise RuntimeError("simulated DB commit failure after anchor fsync")
@@ -199,8 +206,9 @@ def test_commit_failure_after_fsync_creates_detectable_orphan(monkeypatch):
             service.record(service.AuditEvent("test.commit_failure", "info"))
 
     report = _verify()
-    assert not report.valid and "ancla externa incompleta" in report.reason
-    with pytest.raises(RuntimeError, match="Ancla de auditoría inconsistente"):
+    assert not report.valid and "intent presente" in report.reason
+    # A complete signed line without its commit is an ORPHAN: never auto-discarded.
+    with pytest.raises(RuntimeError, match=r"Ancla de auditoría inconsistente.*\(orphan\)"):
         service.assert_anchor_ready_on_startup()
 
 

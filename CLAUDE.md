@@ -50,6 +50,12 @@ Si este archivo contradice el enunciado, manda el enunciado.
     si no puede escribir `authz.allowed`, salvo las rutas `audit_fail_open` (revocaciones).
 12. **Checkpoints del audit** (SEC-03): cada `AUDIT_CHECKPOINT_EVERY` eventos, firma Ed25519 → `audit_checkpoints` +
     `AUDIT_ANCHOR_PATH` (volumen `audit-anchor`, solo app). `verify_integrity()` es la verificación completa.
+13. **Ancla: intent + recuperación** (`app/audit/anchor.py`, `05-anchor-recovery.md`): todo cambio de archivos del ancla
+    ocurre con el lock de sesión del escritor retenido (también el borrado post-commit del intent). Solo se repara
+    automáticamente un fragmento sin `\n` que sea prefijo estricto de la línea firmada del intent; un huérfano completo
+    **nunca** se descarta solo → `scripts/audit_reconcile.py`. Nunca seguir symlinks (`open_nofollow`). La verificación
+    toma el lock solo para fijar el snapshot RR (lock de sesión ANTES de la 1.ª sentencia RR). No añadir cachés por
+    metadatos en la ruta de escritura; `anchor_ready_cached()` es solo para readiness.
 13. **IDOR sin canal lateral** (SEC-04): `explain_miss()` hace siempre 1 consulta de clasificación + 1 evento. No añadir
     consultas que solo se ejecuten cuando el objeto existe.
 14. **Red** (SEC-05): solo el proxy publica puertos; `edge`/`backend` son `internal`. `TRUSTED_PROXIES` = IP fija del

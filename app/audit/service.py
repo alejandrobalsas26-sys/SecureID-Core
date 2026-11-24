@@ -19,10 +19,14 @@ Tamper evidence (SEC-03, docs/security-hardening/03-audit-checkpoints.md)
   mid-chain deletion and reordering.
 * Every ``AUDIT_CHECKPOINT_EVERY`` events a checkpoint (last id + hash, chained to
   the previous checkpoint) is signed with an Ed25519 key that only the app holds.
-  Its external anchor is fsynced BEFORE committing the database transaction:
-  a failed anchor write aborts the checkpoint and the request (fail-closed).
-  A database commit failure after the fsync can leave an orphan external anchor;
-  verification and the startup guard deliberately fail closed in this case.
+  Its external anchor is fsynced BEFORE committing the database transaction, behind a
+  write-ahead intent (app/audit/anchor.py). A failed append is truncated back to its
+  base offset; leftovers are resolved by the next lock holder: aborted/torn appends
+  are repaired automatically WITH quarantined evidence and a chain event, a complete
+  signed line whose commit is not in the database (orphan) is never discarded
+  automatically and requires ``scripts/audit_reconcile.py`` (05-anchor-recovery.md).
+* ``verify_integrity`` holds the writer lock only to pin a REPEATABLE READ snapshot and
+  the anchor size, then scans without blocking writers.
 """
 from __future__ import annotations
 
@@ -47,8 +51,11 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey,
 from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session
 
+from app.audit import anchor
+from app.audit.anchor import AnchorAppendFailed, AnchorStateError
+from app.audit.canonical import canonical
 from app.core.config import get_settings
-from app.db.session import get_sessionmaker
+from app.db.session import get_engine, get_sessionmaker
 from app.models.audit import AuditCheckpoint, AuditLog
 
 log = logging.getLogger("secureid.audit")
@@ -57,6 +64,7 @@ GENESIS = "0" * 64
 _ADVISORY_KEY = 0x5EC1D  # arbitrary constant for the audit chain lock
 _FORBIDDEN_KEY_FRAGMENTS = ("password", "token", "secret", "code", "authorization", "cookie", "hash", "otp", "key")
 _MAX_VALUE_LEN = 256
+_MAX_STEPS = 16  # recovery/evidence transactions allowed before giving up on one write
 
 
 class AuditWriteError(RuntimeError):
@@ -82,29 +90,43 @@ class AuditEvent:
 
 # ------------------------------------------------------------ monitoring ---
 _stats_lock = threading.Lock()
-_stats = {"failures": 0, "last_failure_ts": 0.0, "anchor_failures": 0,
-          "last_anchor_failure_ts": 0.0, "anchor_degraded": False}
+_stats = {"failures": 0, "last_failure_ts": 0.0, "anchor_failures": 0, "last_anchor_failure_ts": 0.0,
+          # Unlogged recovery evidence may exist (set at import, after any repair, at startup).
+          "evidence_scan": True}
 
 
 def _note_failure(kind: str = "failures") -> None:
     with _stats_lock:
         _stats[kind] += 1
         _stats["last_failure_ts" if kind == "failures" else "last_anchor_failure_ts"] = time.time()
-        if kind == "anchor_failures":
-            # Sticky until an operator has investigated and restarted the app.
-            # A 60-second timer must not silently declare the anchor healthy.
-            _stats["anchor_degraded"] = True
+    _invalidate_ready()
+
+
+_ready_lock = threading.Lock()
+_ready = {"ts": float("-inf"), "ok": False}
+
+
+def _invalidate_ready() -> None:
+    _ready["ts"] = float("-inf")
+
+
+def _flag_evidence_scan() -> None:
+    with _stats_lock:
+        _stats["evidence_scan"] = True
 
 
 def writer_status(window_s: int = 60) -> dict[str, Any]:
+    """Per-worker counters. Anchor health is NOT a sticky per-worker flag any more: readiness
+    derives it from the shared files + database (``anchor_consistent``), so every worker
+    reports the same state and a repaired anchor is only reported healthy once verified."""
     with _stats_lock:
         s = dict(_stats)
     now = time.time()
     return {
-        "healthy": (now - s["last_failure_ts"] > window_s) and not s["anchor_degraded"],
+        "healthy": now - s["last_failure_ts"] > window_s,
         "failures_total": s["failures"],
         "anchor_failures_total": s["anchor_failures"],
-        "anchor_degraded": s["anchor_degraded"],
+        "recent_anchor_failure": now - s["last_anchor_failure_ts"] <= window_s,
     }
 
 
@@ -126,8 +148,7 @@ def _clip(v: str | None, n: int) -> str | None:
     return v[:n] if isinstance(v, str) else v
 
 
-def _canonical(fields: dict[str, Any]) -> str:
-    return json.dumps(fields, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str)
+_canonical = canonical
 
 
 def _fields(occurred_at: datetime, ev: AuditEvent | AuditLog, details: dict[str, Any]) -> dict[str, Any]:
@@ -185,13 +206,14 @@ def _cp_hash(signature_b64: str) -> str:
     return hashlib.sha256(signature_b64.encode()).hexdigest()
 
 
-def _maybe_checkpoint(db: Session, last_row: AuditLog) -> dict[str, Any] | None:
-    """Inside the locked audit transaction: sign a checkpoint every N events."""
+def _checkpoint_due(db: Session, last_row: AuditLog) -> tuple[bool, AuditCheckpoint | None]:
     every = get_settings().AUDIT_CHECKPOINT_EVERY
     prev = db.execute(select(AuditCheckpoint).order_by(AuditCheckpoint.id.desc()).limit(1)).scalar_one_or_none()
     since = last_row.id - (prev.last_audit_id if prev else 0)
-    if since < every:
-        return None
+    return since >= every, prev
+
+
+def _make_checkpoint(db: Session, last_row: AuditLog, prev: AuditCheckpoint | None) -> dict[str, Any]:
     created_at = datetime.now(timezone.utc).isoformat()
     prev_hash = _cp_hash(prev.signature) if prev else GENESIS
     kid = key_id()
@@ -205,36 +227,262 @@ def _maybe_checkpoint(db: Session, last_row: AuditLog) -> dict[str, Any] | None:
             "prev_checkpoint_hash": prev_hash, "created_at": created_at, "key_id": kid, "signature": sig}
 
 
-def _append_anchor(entry: dict[str, Any]) -> None:
-    """Durably append before DB commit. Any failure aborts the audit transaction.
+# ------------------------------------------------------------- locking ---
+def _lock(db: Session, timeout_ms: int | None = None) -> None:
+    """Transaction-scoped writer lock, bounded wait (lock_timeout covers advisory locks)."""
+    t = int(timeout_ms or get_settings().AUDIT_LOCK_TIMEOUT_MS)
+    db.execute(text(f"SET LOCAL lock_timeout = '{t}ms'"))
+    db.execute(text("SELECT pg_advisory_xact_lock(:k)"), {"k": _ADVISORY_KEY})
 
-    A crash/DB rollback after fsync may leave an orphan anchor. This is intentional:
-    it is visible to the verifier and requires explicit operator investigation.
+
+# --------------------------------------------------- anchor <-> DB state ---
+def _db_has_checkpoint(db: Session, signature: Any) -> bool:
+    if not isinstance(signature, str):
+        return False
+    return db.execute(select(AuditCheckpoint.id).where(AuditCheckpoint.signature == signature)).first() is not None
+
+
+def _latest_checkpoint_sig(db: Session) -> str | None:
+    return db.execute(select(AuditCheckpoint.signature).order_by(AuditCheckpoint.id.desc()).limit(1)).scalar()
+
+
+def _tail_problem(db: Session, count_lines: bool) -> str | None:
+    """Write-path guard (caller holds the lock). None when appending is safe.
+
+    O(1) in the anchor size: reads only the last line (bounded backwards read), parses
+    one JSON object and verifies one Ed25519 signature against the database head.
+    ``count_lines`` adds a newline count of the whole file (C speed, no parsing); it is
+    used right before every append and by readiness. Corruption in the MIDDLE of the
+    file is the job of ``verify_integrity`` (startup + /audit/verify), which is unchanged.
     """
-    path = get_settings().AUDIT_ANCHOR_PATH
+    if os.path.exists(anchor.intent_path()):
+        return "escritura de ancla pendiente de resolución (intent presente)"
+    last_sig = _latest_checkpoint_sig(db)
+    size = anchor.current_size()
+    if size == 0:
+        return None if last_sig is None else "ancla externa vacía o ausente con checkpoints en BD"
+    line, _ = anchor.last_line_before(size)
+    if line is None:
+        return "cola del ancla externa incompleta (fragmento sin salto de línea)"
     try:
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o640)
+        entry = json.loads(line)
+    except (ValueError, UnicodeError):
+        return "última línea del ancla externa ilegible"
+    if not isinstance(entry, dict) or not _verify_sig(entry):
+        return "última línea del ancla externa con firma inválida"
+    if entry.get("signature") != last_sig:
+        return "el último anclaje externo no coincide con el último checkpoint de la BD (huérfano o borrado)"
+    if count_lines:
+        n_cp = db.execute(select(func.count(AuditCheckpoint.id))).scalar_one()
+        n_lines = anchor.count_lines()
+        if n_lines != n_cp:
+            return f"ancla externa con {n_lines} líneas para {n_cp} checkpoints en BD"
+    return None
+
+
+@dataclass(frozen=True)
+class PendingAnchor:
+    kind: str  # aborted | torn | committed | orphan | inconsistent
+    reason: str
+    base: int = 0
+    size: int = 0
+    intent: dict[str, Any] | None = None
+
+
+def classify_intent(db: Session, intent: dict[str, Any]) -> PendingAnchor:
+    """What happened to the write described by ``intent``? Caller holds the lock, so the
+    writer that left it has finished (committed or aborted) and nobody else is appending."""
+    entry, base, size = intent["entry"], intent["base_size"], anchor.current_size()
+
+    def bad(reason: str) -> PendingAnchor:
+        return PendingAnchor("inconsistent", reason, base, size, intent)
+
+    line = anchor.line_of(entry)
+    if anchor.sha256(line) != intent["line_sha256"]:
+        return bad("el intent no coincide con su propia entrada")
+    if not _verify_sig(entry):
+        return bad("la entrada del intent no tiene una firma válida de esta clave")
+    if size < base:
+        return bad("el ancla es más corta que la base del intent (historia confirmada truncada)")
+    if base > 0:
+        prev, _ = anchor.last_line_before(base)
+        if prev is None or anchor.sha256(prev) != intent.get("prev_line_sha256"):
+            return bad("la línea anterior a la base del intent cambió")
+    if size - base > len(line):
+        return bad("hay más bytes tras la base de los que el intent puede explicar")
+    in_db = _db_has_checkpoint(db, entry.get("signature"))
+    frag = anchor.read_range(base, size)
+    if not frag:
+        if in_db:
+            return bad("checkpoint confirmado en BD sin su línea en el ancla")
+        return PendingAnchor("aborted", "append abortado y revertido antes del commit", base, size, intent)
+    if frag == line:
+        if in_db:
+            return PendingAnchor("committed", "commit confirmado en BD; solo faltaba borrar el intent", base, size, intent)
+        return PendingAnchor("orphan", "línea firmada completa sin checkpoint en BD (commit no confirmado)",
+                             base, size, intent)
+    if len(frag) < len(line) and line.startswith(frag):  # strict prefix ⇒ contains no newline
+        if in_db:
+            return bad("fragmento parcial pero el checkpoint figura en BD")
+        return PendingAnchor("torn", "fragmento parcial de un append no confirmado", base, size, intent)
+    return bad("contenido inesperado después de la base del intent")
+
+
+def _find_torn_evidence(db: Session, size: int) -> tuple[str, int] | None:
+    """Resume a torn-tail repair interrupted after the intent was quarantined."""
+    q = anchor.quarantine_dir()
+    for name in anchor.list_quarantine():
+        m = anchor.QUARANTINE_RE.match(name)
+        if not m or m.group(1) != "torn" or int(m.group(4)) + int(m.group(5)) != size:
+            continue
         try:
-            payload = (_canonical(entry) + "\n").encode()
-            while payload:
-                written = os.write(fd, payload)
-                if written <= 0:
-                    raise OSError("escritura incompleta del ancla externa")
-                payload = payload[written:]
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-    except OSError as exc:
+            intent = anchor.read_intent(os.path.join(q, name))
+        except AnchorStateError:
+            continue
+        if intent is None or intent["base_size"] != int(m.group(4)):
+            continue
+        p = classify_intent(db, intent)
+        if p.kind == "torn" and p.size - p.base == int(m.group(5)):
+            return name, p.base
+    return None
+
+
+def _settle(db: Session) -> bool:
+    """Resolve leftovers of an interrupted anchor write. Caller holds the lock.
+
+    Returns True when it changed files (caller restarts with a fresh transaction).
+    Raises AuditWriteError for every state that must not be repaired automatically.
+    """
+    try:
+        intent = anchor.read_intent()
+    except AnchorStateError as exc:
         _note_failure("anchor_failures")
-        log.critical(_canonical({"event": "audit_anchor_write_failed", "checkpoint_id": entry.get("checkpoint_id"),
-                                 "error": type(exc).__name__}))
-        raise AuditWriteError("audit external anchor write failed") from exc
+        raise AuditWriteError(f"ancla externa requiere revisión del operador: {exc}") from exc
+    if intent is None:
+        size = anchor.current_size()
+        if size and anchor.read_range(size - 1, size) != b"\n":
+            found = _find_torn_evidence(db, size)
+            if found:
+                name, base = found
+                _invalidate_ready()
+                anchor.truncate_to(base)
+                _flag_evidence_scan()
+                log.critical(canonical({"event": "audit_anchor_torn_repair_resumed", "evidence": name,
+                                        "base_size": base, "fragment_len": size - base}))
+                return True
+        return False
+    p = classify_intent(db, intent)
+    _invalidate_ready()
+    if p.kind == "committed":
+        anchor.clear_intent()
+        log.warning(canonical({"event": "audit_anchor_intent_confirmed", "checkpoint_id": intent["entry"].get("checkpoint_id")}))
+        return True
+    if p.kind == "aborted":
+        name = anchor.quarantine_intent("aborted", p.base, 0)
+        _flag_evidence_scan()
+        log.critical(canonical({"event": "audit_anchor_aborted_quarantined", "evidence": name}))
+        return True
+    if p.kind == "torn":
+        # Evidence first (rename needs no free data blocks), then remove the fragment.
+        # A crash in between is resumed by _find_torn_evidence on the next attempt.
+        name = anchor.quarantine_intent("torn", p.base, p.size - p.base)
+        _flag_evidence_scan()
+        anchor.truncate_to(p.base)
+        log.critical(canonical({"event": "audit_anchor_torn_repaired", "evidence": name,
+                                "base_size": p.base, "fragment_len": p.size - p.base}))
+        return True
+    _note_failure("anchor_failures")
+    log.critical(canonical({"event": "audit_anchor_needs_operator", "kind": p.kind, "reason": p.reason}))
+    raise AuditWriteError(f"ancla externa requiere reconciliación del operador ({p.kind}): {p.reason}")
+
+
+# ---------------------------------------------------- recovery evidence ---
+RECOVERY_EVENTS = {"torn": "audit.anchor_torn_repaired", "aborted": "audit.anchor_write_aborted",
+                   "reconcile": "audit.anchor_orphan_quarantined"}
+
+
+def _evidence_logged(db: Session, name: str) -> bool:
+    return db.execute(select(AuditLog.id).where(
+        AuditLog.event_type.in_(list(RECOVERY_EVENTS.values())),
+        AuditLog.details["evidence"].astext == name).limit(1)).first() is not None
+
+
+def _next_unlogged_evidence(db: Session) -> AuditEvent | None:
+    q = anchor.quarantine_dir()
+    for name in anchor.list_quarantine():
+        m = anchor.QUARANTINE_RE.match(name)
+        if m:
+            if _evidence_logged(db, name):
+                continue
+            try:
+                intent = anchor.read_intent(os.path.join(q, name)) or {}
+            except AnchorStateError:
+                intent = {}
+            entry = intent.get("entry") or {}
+            if not _verify_sig(entry):
+                # Only the app can produce signed entries: a forged/garbled quarantine file
+                # must not inject a fake "recovery" into the trail. Reported, not logged.
+                log.critical(canonical({"event": "audit_evidence_unverifiable", "evidence": name}))
+                continue
+            kind = m.group(1)
+            return AuditEvent(
+                RECOVERY_EVENTS[kind], "info",
+                reason=("Recuperación automática del ancla: fragmento incompleto eliminado; evidencia en cuarentena"
+                        if kind == "torn" else "Escritura de ancla abortada y revertida; evidencia en cuarentena"),
+                details={"evidence": name, "base_size": int(m.group(4)), "fragment_len": int(m.group(5)),
+                         "checkpoint_signature": entry.get("signature"), "anchored_audit_id": entry.get("last_audit_id"),
+                         "intent_pid": intent.get("pid")})
+        if anchor.RECONCILE_RE.match(name) and not _evidence_logged(db, name):
+            from app.audit.reconcile import reconcile_event_if_applied
+            ev = reconcile_event_if_applied(name)
+            if ev is not None:
+                return ev
+    return None
 
 
 # ----------------------------------------------------------------- write ---
-def record(ev: AuditEvent) -> None:
-    """Persist an audit event or raise AuditWriteError (never silently drops)."""
+def _write_locked(db: Session, ev: AuditEvent, occurred_at: datetime, details: dict[str, Any]) -> bool:
+    """Insert one chained row (+ checkpoint/anchor when due). Returns True if an intent was written."""
+    prev = db.execute(select(AuditLog.row_hash).order_by(AuditLog.id.desc()).limit(1)).scalar()
+    prev_hash = prev or GENESIS
+    row = AuditLog(
+        occurred_at=occurred_at, event_type=ev.event_type, outcome=ev.outcome,
+        actor_id=ev.actor_id, actor_email=ev.actor_email, actor_role=ev.actor_role,
+        source_ip=ev.source_ip, method=ev.method, path=ev.path, action=ev.action,
+        resource_id=ev.resource_id, reason=ev.reason, request_id=ev.request_id, details=details,
+        prev_hash=prev_hash, row_hash=compute_hash(prev_hash, _fields(occurred_at, ev, details)),
+    )
+    db.add(row)
+    db.flush()
+    due, prev_cp = _checkpoint_due(db, row)
+    if not due:
+        return False
+    problem = _tail_problem(db, count_lines=True)  # never append on top of a mismatching file
+    if problem:
+        raise AuditWriteError(problem)
+    entry = _make_checkpoint(db, row, prev_cp)
+    base = anchor.current_size()
+    try:
+        anchor.write_intent(entry, base)
+        anchor.append_durable(entry, base)
+    except (OSError, AnchorStateError) as exc:
+        _note_failure("anchor_failures")
+        log.critical(canonical({"event": "audit_anchor_write_failed", "checkpoint_id": entry["checkpoint_id"],
+                                "error": type(getattr(exc, "cause", exc)).__name__,
+                                "rolled_back": getattr(exc, "rolled_back", None)}))
+        raise
+    return True
+
+
+def _clear_intent_after_commit() -> None:
+    try:
+        anchor.clear_intent()
+    except OSError as exc:
+        # Harmless: the next lock holder sees the checkpoint in the DB and clears it.
+        log.warning(canonical({"event": "audit_anchor_intent_not_cleared", "error": type(exc).__name__}))
+
+
+def _normalise(ev: AuditEvent) -> dict[str, Any]:
     details = _sanitize(ev.details)
     if ev.source_ip is not None:
         try:
@@ -244,47 +492,102 @@ def record(ev: AuditEvent) -> None:
     ev.reason = _clip(ev.reason, 255)
     ev.path = _clip(ev.path, 512)
     ev.actor_email = _clip(ev.actor_email, 254)
-    occurred_at = datetime.now(timezone.utc)
-    anchor: dict[str, Any] | None = None
-    db: Session | None = None
+    return details
+
+
+def _session_lock(conn) -> None:
+    """Session-level writer lock on a dedicated connection. Unlike the xact lock it is
+    still held AFTER commit, so the post-commit intent removal is serialised too (an
+    unlink outside the lock could delete another worker's in-flight intent)."""
+    t = int(get_settings().AUDIT_LOCK_TIMEOUT_MS)
+    acquired = False
     try:
-        db = get_sessionmaker()()
-        db.execute(text("SELECT pg_advisory_xact_lock(:k)"), {"k": _ADVISORY_KEY})
-        if not anchor_consistent(db):
-            # Covers orphans from commit failure, missing/truncated anchors,
-            # and interrupted writes even while the process is still alive.
-            raise AuditWriteError("audit external anchor is inconsistent")
-        prev = db.execute(select(AuditLog.row_hash).order_by(AuditLog.id.desc()).limit(1)).scalar()
-        prev_hash = prev or GENESIS
-        row = AuditLog(
-            occurred_at=occurred_at, event_type=ev.event_type, outcome=ev.outcome,
-            actor_id=ev.actor_id, actor_email=ev.actor_email, actor_role=ev.actor_role,
-            source_ip=ev.source_ip, method=ev.method, path=ev.path, action=ev.action,
-            resource_id=ev.resource_id, reason=ev.reason, request_id=ev.request_id, details=details,
-            prev_hash=prev_hash, row_hash=compute_hash(prev_hash, _fields(occurred_at, ev, details)),
-        )
-        db.add(row)
-        db.flush()
-        anchor = _maybe_checkpoint(db, row)
-        if anchor is not None:
-            # Keep the PostgreSQL advisory transaction lock while fsyncing the
-            # anchor: concurrent writers cannot reorder signed checkpoints.
-            _append_anchor(anchor)
-        db.commit()
-    except Exception as exc:
-        if db is not None:
-            try:
-                db.rollback()
-            except Exception:  # connection already gone
-                pass
-        _note_failure()
-        # Secondary sink: the sanitised event goes to stdout so it is not lost entirely.
-        log.critical(_canonical({"event": "audit_write_failed", "error": type(exc).__name__,
-                                 "audit_event": _fields(occurred_at, ev, details)}))
-        raise AuditWriteError(f"audit write failed: {type(exc).__name__}") from exc
-    finally:
-        if db is not None:
-            db.close()
+        conn.execute(text(f"SET LOCAL lock_timeout = '{t}ms'"))
+        conn.execute(text("SELECT pg_advisory_lock(:k)"), {"k": _ADVISORY_KEY})
+        acquired = True
+        conn.commit()
+    except BaseException:
+        if acquired:
+            conn.invalidate()  # unknown state: closing the backend releases the lock
+        raise
+
+
+def _run(ev: AuditEvent | None) -> None:
+    """Write ``ev`` (or only pending recovery evidence when ev is None).
+
+    Each loop iteration is ONE locked transaction that does exactly one of: repair a
+    leftover anchor write, log one piece of recovery evidence, or write ``ev``. One
+    checkpoint per transaction at most, so a single intent file is enough.
+    """
+    details = _normalise(ev) if ev is not None else {}
+    occurred_at = datetime.now(timezone.utc)
+    for _ in range(_MAX_STEPS):
+        conn = None
+        db: Session | None = None
+        locked = False
+        try:
+            conn = get_engine().connect()
+            _session_lock(conn)
+            locked = True
+            db = get_sessionmaker()(bind=conn)
+            if _settle(db):
+                db.commit()
+                continue
+            item = _next_unlogged_evidence(db) if _stats["evidence_scan"] else None
+            if item is None:
+                with _stats_lock:
+                    _stats["evidence_scan"] = False
+                if ev is None:
+                    db.commit()
+                    return
+            problem = _tail_problem(db, count_lines=False)
+            if problem:
+                raise AuditWriteError(problem)
+            if item is not None:
+                wrote_intent = _write_locked(db, item, datetime.now(timezone.utc), _normalise(item))
+            else:
+                wrote_intent = _write_locked(db, ev, occurred_at, details)
+            db.commit()
+            if wrote_intent:
+                _clear_intent_after_commit()  # still under the session lock
+            if item is None:
+                return
+        except Exception as exc:
+            if db is not None:
+                try:
+                    db.rollback()
+                except Exception:  # connection already gone
+                    pass
+            _note_failure()
+            if ev is not None:
+                # Secondary sink: the sanitised event goes to stdout so it is not lost entirely.
+                log.critical(canonical({"event": "audit_write_failed", "error": type(exc).__name__,
+                                        "audit_event": _fields(occurred_at, ev, details)}))
+            cause = f": {exc}" if isinstance(exc, (AuditWriteError, AnchorStateError)) else ""
+            raise AuditWriteError(f"audit write failed: {type(exc).__name__}{cause}") from exc
+        finally:
+            if db is not None:
+                db.close()
+            if locked:
+                try:
+                    _session_unlock(conn)
+                except Exception:
+                    log.error("audit session lock release failed; connection invalidated")
+            if conn is not None:
+                conn.close()
+    _note_failure()
+    raise AuditWriteError("la recuperación del ancla no convergió")
+
+
+def record(ev: AuditEvent) -> None:
+    """Persist an audit event or raise AuditWriteError (never silently drops)."""
+    _run(ev)
+
+
+def flush_recovery_evidence() -> None:
+    """Write a chain event for every quarantined recovery artefact that has none yet."""
+    _flag_evidence_scan()
+    _run(None)
 
 
 def record_best_effort(ev: AuditEvent) -> bool:
@@ -331,7 +634,7 @@ def verify_chain(db: Session, batch: int = 1000) -> ChainReport:
 
 def _verify_sig(entry: dict[str, Any]) -> bool:
     try:
-        public_key().verify(base64.b64decode(entry["signature"]), _checkpoint_payload(
+        public_key().verify(base64.b64decode(entry["signature"], validate=True), _checkpoint_payload(
             int(entry["last_audit_id"]), entry["last_row_hash"], entry["prev_checkpoint_hash"],
             entry["created_at"], entry["key_id"]))
         return True
@@ -339,43 +642,89 @@ def _verify_sig(entry: dict[str, Any]) -> bool:
         return False
 
 
-def _read_anchor() -> tuple[list[dict[str, Any]], str | None]:
-    path = get_settings().AUDIT_ANCHOR_PATH
-    if not os.path.exists(path):
-        return [], None
-    entries = []
-    try:
-        with open(path, encoding="utf-8") as fh:
-            for n, line in enumerate(fh, 1):
-                if not line.strip():
-                    continue
-                try:
-                    entry = json.loads(line)
-                except (ValueError, UnicodeError):
-                    return entries, f"línea {n} del ancla externa ilegible"
-                if not isinstance(entry, dict):
-                    return entries, f"línea {n} del ancla externa no es un objeto"
-                entries.append(entry)
-    except (OSError, UnicodeError) as exc:
-        return entries, f"no se puede leer el ancla externa ({type(exc).__name__})"
+def _parse_anchor(data: bytes) -> tuple[list[dict[str, Any]], str | None]:
+    if data and not data.endswith(b"\n"):
+        return [], "cola del ancla externa incompleta (fragmento sin salto de línea)"
+    entries: list[dict[str, Any]] = []
+    for n, line in enumerate(data.split(b"\n")[:-1] if data else [], 1):
+        if not line.strip():
+            return entries, f"línea {n} del ancla externa vacía"
+        try:
+            entry = json.loads(line)
+        except (ValueError, UnicodeError):
+            return entries, f"línea {n} del ancla externa ilegible"
+        if not isinstance(entry, dict):
+            return entries, f"línea {n} del ancla externa no es un objeto"
+        entries.append(entry)
     return entries, None
 
 
-def verify_integrity(db: Session) -> ChainReport:
-    """Chain + checkpoints + anchor, using the writer lock for a stable snapshot.
+@dataclass
+class _Snapshot:
+    fd: int | None
+    size: int
+    intent_present: bool
 
-    Without the lock the verifier could read an anchor between fsync and the
-    database commit and report a false orphan while another worker was writing.
+
+def _session_unlock(conn) -> None:
+    try:
+        released = conn.execute(text("SELECT pg_advisory_unlock(:k)"), {"k": _ADVISORY_KEY}).scalar()
+    except Exception:
+        conn.invalidate()  # closing the backend releases every session-level lock
+        raise
+    if not released:
+        conn.invalidate()
+        raise RuntimeError("el bloqueo de auditoría no estaba retenido por esta sesión")
+
+
+def _take_snapshot(conn) -> _Snapshot:
+    """Hold the writer lock ONLY while pinning a REPEATABLE READ snapshot and the anchor size.
+
+    The session-level lock is taken in a READ COMMITTED setup transaction and the RR
+    snapshot is created by the first statement of the NEXT transaction, i.e. after the
+    lock is held. (Taking pg_advisory_xact_lock as the first RR statement would be wrong:
+    the snapshot is taken when that statement starts, BEFORE waiting for the lock, so a
+    writer committing meanwhile would have its anchor line in the file but its checkpoint
+    invisible: a false orphan. See tests/security/test_audit_verify_concurrency.py.)
+    Writers commit before releasing their xact lock, so every checkpoint whose line is
+    in the file at this moment is visible in the snapshot, and vice versa.
     """
-    db.execute(text("SELECT pg_advisory_xact_lock(:k)"), {"k": _ADVISORY_KEY})
+    t = int(get_settings().AUDIT_LOCK_TIMEOUT_MS)
+    locked = False
+    fd: int | None = None
+    try:
+        conn.execute(text(f"SET LOCAL lock_timeout = '{t}ms'"))
+        conn.execute(text("SELECT pg_advisory_lock(:k)"), {"k": _ADVISORY_KEY})
+        locked = True
+        conn.commit()
+        conn.execution_options(isolation_level="REPEATABLE READ")
+        conn.execute(text("SELECT 1 FROM audit_checkpoints LIMIT 1"))  # pins the snapshot
+        intent_present = os.path.exists(anchor.intent_path())
+        try:
+            fd = anchor.open_nofollow(anchor.anchor_path(), os.O_RDONLY)
+            size = os.fstat(fd).st_size
+        except FileNotFoundError:
+            fd, size = None, 0
+        return _Snapshot(fd, size, intent_present)
+    except BaseException:
+        if fd is not None:
+            os.close(fd)
+        raise
+    finally:
+        if locked:
+            _session_unlock(conn)
+
+
+def _verify_snapshot(db: Session, snap: _Snapshot) -> ChainReport:
+    if snap.intent_present:
+        return ChainReport(False, 0, None, "escritura de ancla pendiente de resolución (intent presente)")
     chain = verify_chain(db)
     if not chain.valid:
         return chain
 
-    def row_hash_of(audit_id: int) -> str | None:
-        return db.execute(select(AuditLog.row_hash).where(AuditLog.id == audit_id)).scalar()
+    def row_hash_of(i: int) -> str | None:
+        return db.execute(select(AuditLog.row_hash).where(AuditLog.id == i)).scalar()
 
-    # 1) checkpoints stored in the database
     prev_hash, prev_last, n_cp = GENESIS, 0, 0
     db_sigs: list[str] = []
     for cp in db.execute(select(AuditCheckpoint).order_by(AuditCheckpoint.id)).scalars():
@@ -394,66 +743,125 @@ def verify_integrity(db: Session) -> ChainReport:
         db_sigs.append(cp.signature)
         n_cp += 1
 
-    # 2) external anchor (survives deletion of rows AND checkpoints by DB-level attackers)
-    entries, err = _read_anchor()
-    if err:
-        return ChainReport(False, chain.checked, None, err, n_cp)
-    if len(entries) != n_cp:
-        return ChainReport(False, chain.checked, None,
-                           f"ancla externa incompleta: {len(entries)} entradas para {n_cp} checkpoints en BD",
-                           n_cp, len(entries))
-    max_anchored = 0
-    for i, e in enumerate(entries):
+    # Streamed with bounded line length: memory does not grow with the anchor.
+    max_anchored, n_anchor = 0, 0
+    lines = anchor.iter_lines(snap.fd, snap.size) if snap.fd is not None else iter(())
+    for i, raw in enumerate(lines):
+        n = i + 1
+        if raw is None:
+            return ChainReport(False, chain.checked, None,
+                               f"línea {n} del ancla externa incompleta, demasiado larga o truncada", n_cp)
+        if not raw.strip():
+            return ChainReport(False, chain.checked, None, f"línea {n} del ancla externa vacía", n_cp)
+        try:
+            e = json.loads(raw)
+        except (ValueError, UnicodeError):
+            return ChainReport(False, chain.checked, None, f"línea {n} del ancla externa ilegible", n_cp)
+        if not isinstance(e, dict):
+            return ChainReport(False, chain.checked, None, f"línea {n} del ancla externa no es un objeto", n_cp)
+        if i >= n_cp:
+            return ChainReport(False, chain.checked, None,
+                               f"ancla externa con más entradas que los {n_cp} checkpoints en BD (huérfano)", n_cp, i)
+        n_anchor = n
         if not _verify_sig(e):
             return ChainReport(False, chain.checked, None, f"ancla {e.get('checkpoint_id')}: firma inválida", n_cp)
         if e["signature"] != db_sigs[i]:
             return ChainReport(False, chain.checked, int(e["last_audit_id"]),
-                               f"ancla {e.get('checkpoint_id')}: checkpoint ausente o desordenado en la BD",
-                               n_cp, i)
+                               f"ancla {e.get('checkpoint_id')}: checkpoint ausente o desordenado en la BD", n_cp, i)
         if row_hash_of(int(e["last_audit_id"])) != e["last_row_hash"]:
             return ChainReport(False, chain.checked, int(e["last_audit_id"]),
                                f"ancla {e.get('checkpoint_id')}: fila anclada ausente o modificada (truncado)", n_cp)
         max_anchored = max(max_anchored, int(e["last_audit_id"]))
-
-    # Sequence IDs can have gaps after transaction rollbacks: count actual
-    # events rather than subtracting ID numbers to measure the unsigned tail.
+    if n_anchor != n_cp:
+        return ChainReport(False, chain.checked, None,
+                           f"ancla externa incompleta: {n_anchor} entradas para {n_cp} checkpoints en BD",
+                           n_cp, n_anchor)
+    # Sequence IDs can have gaps after rollbacks: count real events in the unsigned tail.
     tail = db.execute(select(func.count(AuditLog.id)).where(AuditLog.id > max_anchored)).scalar_one()
-    return ChainReport(True, chain.checked, None, None, n_cp, len(entries), tail)
+    return ChainReport(True, chain.checked, None, None, n_cp, n_anchor, tail)
+
+
+def verify_integrity(db: Session | None = None) -> ChainReport:
+    """Chain + signed checkpoints + external anchor on one consistent snapshot.
+
+    Uses its own connection (``db`` is accepted for backwards compatibility and is not
+    used): the writer lock is held for milliseconds, the scan runs lock-free.
+    """
+    conn = get_engine().connect()
+    snap: _Snapshot | None = None
+    try:
+        snap = _take_snapshot(conn)
+        with Session(bind=conn) as s:
+            return _verify_snapshot(s, snap)
+    finally:
+        if snap is not None and snap.fd is not None:
+            os.close(snap.fd)
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        conn.close()
 
 
 def anchor_consistent(db: Session) -> bool:
-    """Cheap readiness check: all stored checkpoints must have external anchors.
+    """Readiness: no pending intent, anchor tail == DB head and line count == checkpoints.
 
-    Full row-chain verification remains the auditor's explicit operation; this
-    lightweight check intentionally avoids scanning every audit event on /ready.
+    Shared state (files + DB), so all workers agree; a repaired anchor is only reported
+    healthy after this check passes. Waits at most 2 s for the writer lock.
     """
     try:
-        db.execute(text("SELECT pg_advisory_xact_lock(:k)"), {"k": _ADVISORY_KEY})
-        cp_count = db.execute(select(func.count(AuditCheckpoint.id))).scalar_one()
-        entries, err = _read_anchor()
-        if err or len(entries) != cp_count:
-            return False
-        if not entries:
-            return True
-        latest = db.execute(select(AuditCheckpoint.signature).order_by(AuditCheckpoint.id.desc()).limit(1)).scalar_one()
-        return _verify_sig(entries[-1]) and entries[-1]["signature"] == latest
+        _lock(db, timeout_ms=min(2000, get_settings().AUDIT_LOCK_TIMEOUT_MS))
+        return _tail_problem(db, count_lines=True) is None
     except Exception:
         return False
 
 
+def anchor_ready_cached() -> bool:
+    """Readiness entry point. /health/ready is public (via nginx), and the real check takes
+    the writer lock and counts anchor lines; a flood of probes must not throttle writers.
+    One check per AUDIT_READY_CACHE_SECONDS per worker, computed by one thread at a time;
+    invalidated by any local failure or repair. Enforcement never uses this cache: every
+    write re-checks the tail under the lock."""
+    ttl = get_settings().AUDIT_READY_CACHE_SECONDS
+    with _ready_lock:
+        if time.monotonic() - _ready["ts"] < ttl:
+            return bool(_ready["ok"])
+        try:
+            with get_sessionmaker()() as db:
+                ok = anchor_consistent(db)
+        except Exception:
+            ok = False
+        _ready.update(ts=time.monotonic(), ok=ok)
+        return ok
+
+
 def assert_anchor_ready_on_startup() -> None:
-    """Refuse startup on orphan/missing anchors or an inaccessible anchor sink."""
-    with get_sessionmaker()() as db:
-        report = verify_integrity(db)
+    """Resolve auto-repairable leftovers, log their evidence, then verify everything.
+
+    Refuses to start on orphans, tampering or an inaccessible anchor sink.
+    """
+    sm = get_sessionmaker()
+    try:
+        for _ in range(_MAX_STEPS):
+            with sm() as db:
+                _lock(db)
+                changed = _settle(db)
+                db.commit()
+            if not changed:
+                break
+        flush_recovery_evidence()
+    except (AuditWriteError, AnchorStateError, OSError) as exc:
+        raise RuntimeError(f"Ancla de auditoría inconsistente: {exc}; requiere revisión del operador") from exc
+    report = verify_integrity()
     if not report.valid:
         raise RuntimeError(f"Ancla de auditoría inconsistente: {report.reason}; requiere revisión del operador")
     path = get_settings().AUDIT_ANCHOR_PATH
     try:
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o640)
+        fd = anchor.open_nofollow(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT)
         try:
             os.fsync(fd)
         finally:
             os.close(fd)
-    except OSError as exc:
+    except (OSError, AnchorStateError) as exc:
         raise RuntimeError("Ancla de auditoría inaccesible; inicio cancelado") from exc

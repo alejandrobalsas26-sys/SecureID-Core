@@ -1,0 +1,2 @@
+{"tree": "baseline", "events": 100000, "health_threads": 8, "health_checks_5s": 90, "writes_5s": 11, "write_p50_ms": 468.8, "write_max_ms": 600.9}
+{"tree": "secureid-core", "events": 100000, "health_threads": 8, "health_checks_5s": 551, "writes_5s": 69, "write_p50_ms": 70.4, "write_max_ms": 222.8}

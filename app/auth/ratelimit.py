@@ -88,3 +88,27 @@ def ping() -> bool:
         return bool(get_redis().ping())
     except redis.RedisError:
         return False
+
+
+# Cluster-wide single-flight lock (one token holder at a time, auto-expiring).
+_RELEASE_LUA = """
+if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) end
+return 0
+"""
+
+
+def acquire_singleflight(name: str, ttl_ms: int) -> str | None:
+    """Return a token if acquired, None if another holder is active. Fail-closed."""
+    token = secrets.token_hex(16)
+    try:
+        ok = get_redis().set(f"sf:{name}", token, nx=True, px=ttl_ms)
+    except redis.RedisError as exc:
+        raise RateLimitUnavailable(str(exc)) from exc
+    return token if ok else None
+
+
+def release_singleflight(name: str, token: str) -> None:
+    try:
+        get_redis().eval(_RELEASE_LUA, 1, f"sf:{name}", token)
+    except redis.RedisError:
+        pass  # expires by TTL

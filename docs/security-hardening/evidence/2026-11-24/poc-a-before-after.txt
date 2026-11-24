@@ -1,0 +1,14 @@
+== baseline
+1) 3rd event rejected (fail-closed) : audit write failed: AuditWriteError
+2) anchor bytes after failure          : 195 | base before append was 0 | intent present: False
+3) anchor_consistent after 'disk freed': False
+4) next audited write                  : REJECTED -> audit write failed: AuditWriteError
+5) writer_status                       : {'healthy': False, 'failures_total': 2, 'anchor_failures_total': 1, 'anchor_degraded': True}
+6) verify_integrity                    : False | línea 1 del ancla externa ilegible
+== secureid-core
+1) 3rd event rejected (fail-closed) : audit write failed: AnchorAppendFailed
+2) anchor bytes after failure          : 0 | base before append was 0 | intent present: True
+3) anchor_consistent after 'disk freed': False
+4) next write accepted
+5) writer_status                       : {'healthy': False, 'failures_total': 1, 'anchor_failures_total': 1, 'recent_anchor_failure': True}
+6) verify_integrity                    : True | None

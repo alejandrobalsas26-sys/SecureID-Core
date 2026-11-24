@@ -1,6 +1,6 @@
 # Intervención de hardening — Informe de hallazgos y remediación
 
-> **Actualización posterior (24 nov. 2026):** este informe y sus cifras de 314 tests y 39/39 de despliegue son la evidencia **histórica** de la versión anterior. La nueva ronda de correcciones al anclaje del log, `.env.example` y OpenAPI se documenta en [`04-final-review.md`](04-final-review.md); sus regresiones añadidas **no forman parte de aquellas cifras** hasta ejecutarlas de nuevo.
+> **Actualización posterior (24 nov. 2026):** este informe y sus cifras de 314 tests y 39/39 de despliegue son la evidencia **histórica** de la versión anterior. La ronda de correcciones al anclaje del log, `.env.example` y OpenAPI se documenta en [`04-final-review.md`](04-final-review.md), y la remediación final del ancla (recuperación ante ENOSPC y crashes, huérfanos, verificación sin bloqueo, coste por escritura) en [`05-anchor-recovery.md`](05-anchor-recovery.md): **368 passed** en ejecución nativa, con evidencia en `evidence/2026-11-24/`.
 
 **Fecha:** 2026-11-16 · **Base:** commit `e62bbd6` · **Resultado:** commits `7e84671`, `11d4a5c` y siguientes
 **Naturaleza:** autoevaluación Blue Team del equipo sobre su propio sistema. **No** es el informe de la auditoría

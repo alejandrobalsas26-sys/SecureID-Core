@@ -4,8 +4,14 @@
 
 Esta revisión implementa cambios sobre el código del ZIP recibido (commit base `f221c76`).
 No es una certificación de seguridad ni reemplaza el pentest externo. Se añadieron
-**8 pruebas** de regresión; **no se afirma que hayan pasado** hasta ejecutarlas contra
-PostgreSQL y Redis aislados. Los 314 tests y 39/39 previos son resultados históricos.
+**8 pruebas** de regresión. Los 314 tests y 39/39 previos son resultados históricos.
+
+> **Actualización (24 nov. 2026, revisión independiente):** las 8 pruebas se ejecutaron contra PostgreSQL 16 y Redis 7
+> aislados: **322 passed** (nativo, no en contenedor). La revisión encontró que R-01 dejaba un bloqueo permanente ante
+> escrituras parciales y crashes, que `/audit/verify` bloqueaba a los escritores y que el coste por escritura era O(n).
+> La remediación, los resultados (**368 passed**) y los riesgos que quedan están en
+> [`05-anchor-recovery.md`](05-anchor-recovery.md). Los puntos 3 y 4 de R-01 fueron sustituidos (intent + salud basada
+> en estado; verificación con snapshot y lock mínimo).
 
 ## R-01 · Anclaje del audit con fallo de disco/commit
 

@@ -1,0 +1,18 @@
+== baseline
+1) 3rd event rejected (fail-closed) : audit write failed: AnchorAppendFailed
+2) anchor bytes after failure          : 0 (file NOT truncated back)
+3) anchor_consistent after 'disk freed': False
+4) next write accepted
+5) writer_status                       : {'healthy': False, 'failures_total': 1, 'anchor_failures_total': 1, 'recent_anchor_failure': True}
+6) verify_integrity                    : True | None
+{"scenario": "mid_append", "tree": "baseline", "child_exit": 137, "after_crash": {"anchor_bytes": 195, "anchor_ends_newline": false, "intent_exists": false, "db_rows": 2, "db_checkpoints": 0}, "startup": "REFUSED: Ancla de auditoría inconsistente: línea 1 del ancla externa ilegible; requiere revisión del operador", "next_write": "REJECTED: audit write failed: AuditWriteError", "verify": {"valid": false, "reason": "línea 1 del ancla externa ilegible"}, "final": {"anchor_bytes": 195, "anchor_ends_newline": false, "intent_exists": false, "db_rows": 2, "db_checkpoints": 0}}
+{"scenario": "after_anchor_fsync", "tree": "baseline", "child_exit": 137, "after_crash": {"anchor_bytes": 390, "anchor_ends_newline": true, "intent_exists": false, "db_rows": 2, "db_checkpoints": 0}, "startup": "REFUSED: Ancla de auditoría inconsistente: ancla externa incompleta: 1 entradas para 0 checkpoints en BD; requiere revisión del operador", "next_write": "REJECTED: audit write failed: AuditWriteError", "verify": {"valid": false, "reason": "ancla externa incompleta: 1 entradas para 0 checkpoints en BD"}, "final": {"anchor_bytes": 390, "anchor_ends_newline": true, "intent_exists": false, "db_rows": 2, "db_checkpoints": 0}}
+== secureid-core
+1) 3rd event rejected (fail-closed) : audit write failed: AnchorAppendFailed
+2) anchor bytes after failure          : 0 (file NOT truncated back)
+3) anchor_consistent after 'disk freed': False
+4) next write accepted
+5) writer_status                       : {'healthy': False, 'failures_total': 1, 'anchor_failures_total': 1, 'recent_anchor_failure': True}
+6) verify_integrity                    : True | None
+{"scenario": "mid_append", "tree": "secureid-core", "child_exit": 137, "after_crash": {"anchor_bytes": 195, "anchor_ends_newline": false, "intent_exists": true, "db_rows": 2, "db_checkpoints": 0}, "startup": "ok", "next_write": "accepted", "verify": {"valid": true, "reason": null}, "final": {"anchor_bytes": 390, "anchor_ends_newline": true, "intent_exists": false, "db_rows": 4, "db_checkpoints": 1}}
+{"scenario": "after_anchor_fsync", "tree": "secureid-core", "child_exit": 137, "after_crash": {"anchor_bytes": 390, "anchor_ends_newline": true, "intent_exists": true, "db_rows": 2, "db_checkpoints": 0}, "startup": "REFUSED: Ancla de auditoría inconsistente: ancla externa requiere reconciliación del operador (orphan): línea firmada completa sin checkpoint en BD (commit no c", "next_write": "REJECTED: audit write failed: AuditWriteError: ancla externa requiere reconciliación del operador (orphan): línea firmad", "verify": {"valid": false, "reason": "escritura de ancla pendiente de resolución (intent presente)"}, "final": {"anchor_bytes": 390, "anchor_ends_newline": true, "intent_exists": true, "db_rows": 2, "db_checkpoints": 0}}

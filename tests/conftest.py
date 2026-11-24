@@ -78,8 +78,14 @@ def _clean_state(request):
             conn.execute(text(f"ALTER TABLE {t} ENABLE TRIGGER USER"))
     from app.core.config import get_settings
     anchor = Path(get_settings().AUDIT_ANCHOR_PATH)
-    if anchor.exists():
-        anchor.unlink()
+    for f in (anchor, Path(str(anchor) + ".intent"), Path(str(anchor) + ".intent.tmp")):
+        if f.exists():
+            f.unlink()
+    import shutil
+    shutil.rmtree(anchor.parent / "quarantine", ignore_errors=True)
+    from app.audit import service as _svc
+    _svc._stats["evidence_scan"] = True
+    _svc._invalidate_ready()
     from app.auth.ratelimit import get_redis
     r = get_redis()
     for pattern in ("rl:*", "totp:*"):

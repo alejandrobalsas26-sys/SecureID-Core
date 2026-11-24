@@ -25,7 +25,7 @@ class _DeadSession:
 @pytest.fixture
 def audit_down(monkeypatch):
     from app.audit import service
-    monkeypatch.setattr(service, "get_sessionmaker", lambda: (lambda: _DeadSession()))
+    monkeypatch.setattr(service, "get_sessionmaker", lambda: (lambda **kw: _DeadSession()))
     return monkeypatch
 
 
@@ -93,7 +93,7 @@ def test_revocation_never_blocked_by_audit_outage(client, f, admin_engine, audit
 def test_recovery_after_outage(client, f, admin_engine, monkeypatch):
     from app.audit import service
     emp = f.user()
-    monkeypatch.setattr(service, "get_sessionmaker", lambda: (lambda: _DeadSession()))
+    monkeypatch.setattr(service, "get_sessionmaker", lambda: (lambda **kw: _DeadSession()))
     assert client.get("/api/v1/users/me", headers=f.auth(emp)).status_code == 503
     monkeypatch.undo()
     assert client.get("/api/v1/users/me", headers=f.auth(emp)).status_code == 200
