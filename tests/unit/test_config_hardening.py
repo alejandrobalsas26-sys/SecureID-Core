@@ -1,5 +1,6 @@
 """SEC-05/SEC-08 regression: unsafe configurations are refused at boot."""
 import os
+from pathlib import Path
 
 import pytest
 from pydantic import ValidationError
@@ -36,6 +37,17 @@ def test_management_network_and_gateway_accepted():
 def test_default_allowlist_is_loopback_only():
     from app.core.config import Settings
     assert Settings.model_fields["ADMIN_ALLOWED_NETWORKS"].default == "127.0.0.1/32,::1/128"
+
+
+def test_env_example_matches_secure_compose_defaults():
+    """The optional example must not undo TLS or add a broad management CIDR."""
+    env_path = Path(__file__).resolve().parents[2] / ".env.example"
+    entries = dict(line.split("=", 1) for line in env_path.read_text().splitlines()
+                   if line and not line.startswith("#") and "=" in line)
+    assert entries["PUBLIC_BASE_URL"] == "https://localhost"
+    assert entries["COOKIE_SECURE"] == "true"
+    assert entries["ADMIN_ALLOWED_NETWORKS"] == "172.30.10.1/32"
+    assert "172.16.0.0/12" not in env_path.read_text()
 
 
 @pytest.mark.parametrize("proxies", ["0.0.0.0/0", "172.16.0.0/12"])

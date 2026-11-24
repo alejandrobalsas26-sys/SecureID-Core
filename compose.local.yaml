@@ -1,0 +1,11 @@
+# Override opcional para Windows/Docker Desktop (mantiene otros labs intactos).
+# Uso: docker compose -f compose.yaml -f compose.local.yaml up -d --build
+# Solo escucha en loopback, no publica SecureID Core en toda la LAN.
+services:
+  proxy:
+    ports: !override
+      - "127.0.0.1:443:8443"
+
+  mailpit:
+    ports: !override
+      - "127.0.0.1:18025:8025"

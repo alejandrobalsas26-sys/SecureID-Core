@@ -1,0 +1,53 @@
+<task>
+  <role>Independent senior application security auditor and adversarial reviewer</role>
+  <language>English</language>
+  <objective>
+    Review the attached SecureID Core project as a skeptical third party. Do not
+    accept the prior audit claims, test results, or my change summary as proof.
+    Inspect the implementation, reproduce vulnerabilities, and report evidence.
+  </objective>
+  <context>
+    FastAPI with PEP/PDP access control, PostgreSQL, Redis, MFA, and append-only
+    hash-chained audit logs signed with Ed25519 and anchored in a Docker volume.
+    A prior code review found three issues: a DB-commit-before-anchor crash gap,
+    an insecure optional .env example, and missing Swagger BearerAuth metadata.
+    This package attempts to fix those issues.
+  </context>
+  <priorities>
+    <item priority="P0">
+      Analyze audit transaction ordering, external fsync durability, locking,
+      exception propagation, and the possibility of DB/anchor divergence after
+      crashes. Try commit failures, ENOSPC, partial writes, multiple workers,
+      missing and truncated anchor files, restarts, checkpoint deletion, and
+      adversarial DB edits. Verify whether actions truly fail closed.
+    </item>
+    <item priority="P1">
+      Verify each DB checkpoint has a matching signed external anchor, in order.
+      Inspect readiness behavior, startup integrity checks, and whether status
+      can incorrectly recover or disagree across workers.
+    </item>
+    <item priority="P1">
+      Confirm .env.example matches the actual Compose TLS setup and does not
+      loosen the management IP allowlist. Confirm OpenAPI's BearerAuth matches
+      runtime access controls, including public and MFA-specific endpoints.
+    </item>
+    <item priority="P2">
+      Independently inspect IDOR, timing side channels, rate limits, CSRF,
+      forwarded headers, JWT validation, MFA, secrets, database privileges,
+      Docker runtime isolation, and dependency supply-chain risks.
+    </item>
+  </priorities>
+  <verification>
+    <instruction>Run the full real test suite against isolated PostgreSQL and Redis, if available.</instruction>
+    <instruction>Run deployment checks on official Docker images and capture actual output.</instruction>
+    <instruction>Do not claim success for commands you could not run.</instruction>
+    <instruction>Write a minimal PoC and regression test for every newly confirmed vulnerability.</instruction>
+    <instruction>Do not reset production volumes, leak secrets, or modify unrelated user data.</instruction>
+  </verification>
+  <deliverable>
+    <format>Concise technical report in Spanish, with severity, exact paths, exploit preconditions, reproducer, and evidence.</format>
+    <format>Separate confirmed findings from hypotheses and architecture tradeoffs.</format>
+    <format>Provide specific patch proposals and remaining risks; do not call the app invulnerable.</format>
+    <format>Give a go/no-go recommendation for an academic live demonstration.</format>
+  </deliverable>
+</task>

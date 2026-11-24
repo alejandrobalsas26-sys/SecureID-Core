@@ -41,6 +41,15 @@ git clone <repo> secureid-core && cd secureid-core
 docker compose up -d --build
 ```
 
+En Windows con Docker Desktop y otros laboratorios instalados, se incluye
+`compose.local.yaml` para publicar **solo en localhost** los puertos 443 y 18025,
+sin pisar Mailpit en 8025 ni los servicios de Phishing Forge:
+
+```bash
+docker compose -f compose.yaml -f compose.local.yaml up -d --build
+docker compose -f compose.yaml -f compose.local.yaml ps
+```
+
 Antes del primer arranque conviene fijar la IP de la VM en el certificado y como origen público
 (`TLS_SANS=…,<ip-vm>` y `PUBLIC_BASE_URL=https://<ip-vm>` en `.env`, ver `docs/security-hardening/01-tls-network.md`).
 Sin `.env` también funciona (certificado para `localhost`). En el primer arranque el servicio `init` genera la clave RSA-3072 del JWT, la clave AES-256 de MFA y
@@ -61,7 +70,9 @@ docker compose run --rm --no-deps --entrypoint cat migrate /run/secureid-admin/d
 | `https://<IP-VM>/docs` | Swagger UI (OpenAPI). HTTP (puerto 80) redirige a HTTPS |
 | `http://127.0.0.1:8025` | Mailpit: buzón donde llegan los correos de restablecimiento (solo desde la VM) |
 
-Reinicio limpio (borra datos **y** secretos): `docker compose down -v && docker compose up -d --build`.
+**Advertencia:** `docker compose down -v` borra datos **y** secretos; **NO lo ejecute para actualizar**
+ni para probar los cambios de audit. Para parar sin borrar volúmenes:
+`docker compose -f compose.yaml -f compose.local.yaml stop`.
 
 ## 3. Uso rápido
 

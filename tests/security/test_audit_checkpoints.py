@@ -1,6 +1,8 @@
 """SEC-03 regression: signed checkpoints + external anchor detect modification, deletion,
 reordering and TRUNCATION of the audit trail, including deletion of checkpoints."""
 import json
+import os
+from pathlib import Path
 
 import pytest
 from sqlalchemy import text
@@ -123,6 +125,94 @@ def test_corrupted_anchor_is_reported():
     with open(get_settings().AUDIT_ANCHOR_PATH, "a") as fh:
         fh.write("{not json\n")
     assert not _verify().valid
+
+
+def test_missing_anchor_file_is_not_treated_as_valid(client):
+    """An empty/missing file must not hide an existing signed DB checkpoint."""
+    from app.core.config import get_settings
+    _events(3)
+    Path(get_settings().AUDIT_ANCHOR_PATH).unlink()
+    rep = _verify()
+    assert not rep.valid and "ancla externa incompleta" in rep.reason
+    ready = client.get("/health/ready")
+    assert ready.status_code == 503 and ready.json()["checks"]["audit_writer"] is False
+
+
+def test_missing_last_anchor_line_detected():
+    """A lost append (or truncated tail) must not pass full integrity verification."""
+    from app.core.config import get_settings
+    _events(6)
+    path = Path(get_settings().AUDIT_ANCHOR_PATH)
+    lines = path.read_text().splitlines(keepends=True)
+    path.write_text("".join(lines[:-1]))
+    rep = _verify()
+    assert not rep.valid and rep.checkpoints_verified == 2 and rep.anchors_verified == 1
+
+
+def test_anchor_io_error_rolls_back_checkpoint_and_sticks_readiness(monkeypatch, client):
+    """No checkpoint is committed if its external fsync/append fails."""
+    from app.audit import service
+    from app.db.session import get_sessionmaker
+
+    _events(2)
+    monkeypatch.setattr(service, "_stats", {**service._stats, "anchor_degraded": False})
+    original_open = os.open
+
+    def no_space(path, *args, **kwargs):
+        if path == service.get_settings().AUDIT_ANCHOR_PATH:
+            raise OSError("simulated ENOSPC")
+        return original_open(path, *args, **kwargs)
+
+    with monkeypatch.context() as m:
+        m.setattr(service.os, "open", no_space)
+        with pytest.raises(service.AuditWriteError):
+            service.record(service.AuditEvent("test.anchor_io", "info"))
+
+    with get_sessionmaker()() as db:
+        assert db.execute(text("SELECT count(*) FROM audit_log")).scalar_one() == 2
+        assert db.execute(text("SELECT count(*) FROM audit_checkpoints")).scalar_one() == 0
+    assert service.writer_status(window_s=0)["healthy"] is False
+    assert service.writer_status()["anchor_degraded"] is True
+    assert client.get("/health/ready").status_code == 503
+
+
+def test_commit_failure_after_fsync_creates_detectable_orphan(monkeypatch):
+    """The opposite crash window is observable, not a hidden tail deletion."""
+    from app.audit import service
+    from app.db.session import get_sessionmaker
+
+    _events(2)
+    real_sessionmaker = get_sessionmaker()
+
+    def fail_commit_session():
+        db = real_sessionmaker()
+
+        def fail_commit():
+            raise RuntimeError("simulated DB commit failure after anchor fsync")
+
+        db.commit = fail_commit
+        return db
+
+    with monkeypatch.context() as m:
+        m.setattr(service, "get_sessionmaker", lambda: fail_commit_session)
+        with pytest.raises(service.AuditWriteError):
+            service.record(service.AuditEvent("test.commit_failure", "info"))
+
+    report = _verify()
+    assert not report.valid and "ancla externa incompleta" in report.reason
+    with pytest.raises(RuntimeError, match="Ancla de auditoría inconsistente"):
+        service.assert_anchor_ready_on_startup()
+
+
+def test_invalid_base64_signature_in_anchor_does_not_crash_verifier():
+    from app.core.config import get_settings
+    _events(3)
+    path = Path(get_settings().AUDIT_ANCHOR_PATH)
+    entry = json.loads(path.read_text().strip())
+    entry["signature"] = "%%%notbase64%%%"
+    path.write_text(json.dumps(entry) + "\n")
+    rep = _verify()
+    assert not rep.valid and "firma inválida" in rep.reason
 
 
 def test_residual_window_is_reported_not_hidden(admin_engine):

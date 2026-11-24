@@ -2,9 +2,9 @@ from fastapi import APIRouter
 from fastapi.responses import JSONResponse
 from sqlalchemy import text
 
-from app.audit.service import writer_status
+from app.audit.service import anchor_consistent, writer_status
 from app.auth.ratelimit import ping
-from app.db.session import get_engine
+from app.db.session import get_engine, get_sessionmaker
 
 router = APIRouter(prefix="/health", tags=["health"])
 
@@ -24,6 +24,13 @@ def ready():
     except Exception:
         pass
     checks["redis"] = ping()
-    checks["audit_writer"] = writer_status()["healthy"]  # no audit write failures in the last 60 s
+    anchor_ok = False
+    if checks["database"]:
+        try:
+            with get_sessionmaker()() as db:
+                anchor_ok = anchor_consistent(db)
+        except Exception:
+            pass
+    checks["audit_writer"] = writer_status()["healthy"] and anchor_ok
     ok = all(checks.values())
     return JSONResponse({"status": "ready" if ok else "not_ready", "checks": checks}, status_code=200 if ok else 503)
