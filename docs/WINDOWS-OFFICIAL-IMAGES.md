@@ -15,8 +15,13 @@ entorno no tenía acceso a Docker Hub. Este procedimiento repite lo esencial con
   - **subred 172.x libre**, comprobada contra las redes Docker existentes.
   Así no choca con un laboratorio SecureID ya en marcha.
 - **No modifica** `compose.yaml` ni ningún archivo del proyecto. Genera una copia renderizada en la carpeta de evidencia.
-- **No toca** otros contenedores ni volúmenes. Al final borra **solo** su propio proyecto (`down -v`); con
+- **No toca** otros contenedores, volúmenes ni imágenes. Al final borra **solo** su propio proyecto (`down -v`); con
   `-Keep`/`--keep` lo deja en marcha.
+- **Imágenes de la app con nombre aislado:** construye `secureid-offval-<UTC>/secureid-core:1.2.0` (y `-test`), nunca
+  `secureid-core:1.2.0`, y al terminar borra solo esas etiquetas. Un paso propio comprueba que la imagen
+  `secureid-core:1.2.0` de su laboratorio tiene el **mismo ID antes y después** (R-04).
+- **La verificación usa los puertos del proyecto aislado**, también para la redirección HTTP→HTTPS. Así nunca mide
+  otro despliegue que tenga el 80 (R-05).
 - **Origen de las imágenes:** el digest local (`RepoDigests`) debe coincidir con el que sirve el registro en ese
   momento (`docker buildx imagetools inspect`). Los digests se guardan en `official-image-digests.json`.
 - **Pasos:** arranque y health, HTTPS `/health/ready` con la CA del laboratorio, **suite completa** en el

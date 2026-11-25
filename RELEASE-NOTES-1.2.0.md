@@ -32,6 +32,8 @@ Leyenda:
 | R-02 | — | *Nuevo en la validación*: con `cap_drop: [ALL]`, el healthcheck de redis (root) no podía leer `redis_password` y el contenedor quedaba unhealthy | Corregido antes de la entrega (`DAC_READ_SEARCH`) · Verificado en despliegue |
 | R-03 | — | *Nuevo en la validación*: el primer borrador de `official_images_check.py` renderizaba con el nombre de proyecto por defecto y habría reutilizado (y borrado con `down -v`) volúmenes `secureid-core_*` | Corregido antes de la entrega, con una red de seguridad que aborta si algún recurso no lleva el prefijo aislado · Autoprueba con volumen señuelo intacto |
 | R-01 | — | *Nuevo en la validación*: la evidencia puesta en cuarentena por un worker solo la registraba ese worker. Ahora cualquier worker la detecta (mtime del directorio compartido) | Implementado · Probado · Verificado en despliegue |
+| R-04 | — | *Nuevo en la validación*: el script de imágenes oficiales construía la app como `secureid-core:1.2.0` y así **re-etiquetaba la imagen del laboratorio** (mismo contenido, otra configuración). Ahora construye `secureid-offval-<ts>/secureid-core:1.2.0`, la red de seguridad rechaza cualquier `secureid-core:*` sin prefijo y la limpieza borra solo esas etiquetas | Corregido · Autoprueba en la VM: imagen del laboratorio con el mismo ID antes y después |
+| R-05 | — | *Nuevo en la validación*: `verify_deployment.py` comprobaba la redirección HTTP→HTTPS en `localhost:80` fijo. En una verificación aislada (puertos libres) sondeaba **el proxy de otro despliegue**, y «proxy publica 443 y 80» se daba por buena con puertos no estándar. Nuevo `--http-port` | Corregido · Autoprueba en la VM con el 80 libre: `proxy publica 18443 y 18444` y `HTTP → 301` contra el despliegue aislado |
 
 ## Validación (resumen; detalle y evidencias en el paquete B)
 
@@ -46,6 +48,7 @@ Leyenda:
 | ENOSPC real (tmpfs de 8 KiB) | 16/16 readiness 503 durante el fallo; 16/16 en 200 tras ampliar el volumen; con la sonda activa sigue en 503 mientras el volumen está lleno, también tras 45 s sin tráfico | VM, imagen final |
 | Backup → pérdida del volumen → restauración | Obsoleto y alterado rechazados (exit 2); válido aplicado; API sana; VALID | VM, imagen final |
 | Bootstrap de admin (hardened limpio y lab→hardened) | 403 hasta MFA + cambio de contraseña; después 200; duplicado rechazado; VALID | VM, imagen final |
+| Autoprueba de `official-images-check` (`--skip-pull --skip-suite`) | PASS=10 FAIL=0 SKIP=6 (origen y suite omitidos por diseño de la autoprueba). Imagen del laboratorio, volúmenes y señuelo intactos; 0 restos | VM, imágenes **sustitutas**, commit `b6f9843` |
 
 Builds en la VM:
 - Build 1: base 1.2.0.
@@ -53,7 +56,8 @@ Builds en la VM:
 - **Build 3 (final)**: + timeout de healthcheck de workers.
 
 Los commits posteriores al build 3 solo cambian
-`scripts/official_images_check.py`, que no entra en la imagen.
+`scripts/official_images_check.py`, `scripts/verify_deployment.py` y documentación. Ninguno entra en la imagen
+(el `Dockerfile` copia una lista explícita de scripts).
 
 ## Cambios operativos
 - Imagen `secureid-core:1.2.0`, API 1.2.0, migración `0003_admin_bootstrap` (no destructiva).

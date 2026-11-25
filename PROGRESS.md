@@ -101,4 +101,7 @@ Correcciones F-01…F-15 (ver `RELEASE-NOTES-1.2.0.md`), bootstrap de admin, bac
 compartida, Swagger local. Validado en VM QEMU: suite 429 passed / 1 skipped (que pasa aparte con SYS_ADMIN), E2E F01–F18
 21/21 en una ejecución, verify_deployment lab 43/43 y hardened 39/39. Pendiente: imágenes oficiales
 (`scripts/official-images-check.*`), F-09, F-07 parcial y replicación remota del ancla.
+Tras empaquetar, una nueva autoprueba en la VM sacó a la luz **R-04** (el script re-etiquetaba `secureid-core:1.2.0` del
+laboratorio) y **R-05** (verify_deployment medía HTTP en `:80` fijo). Ambos están corregidos y la autoprueba final
+da PASS=10 FAIL=0 SKIP=6, con la imagen, los volúmenes y el señuelo intactos.
 
