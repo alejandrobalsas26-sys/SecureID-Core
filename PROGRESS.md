@@ -95,3 +95,10 @@ Lista completa y razonada en `docs/security-hardening/README.md` §6 (RR-01…RR
 
 ## Siguiente paso accionable
 En la VM: `docker compose up -d --build && sudo python3 scripts/verify_deployment.py --privileged-checks`.
+
+## 2026-11-25 — Release 1.2.0 (remediación de la auditoría final en VM)
+Correcciones F-01…F-15 (ver `RELEASE-NOTES-1.2.0.md`), bootstrap de admin, backup/restore del ancla, readiness
+compartida, Swagger local. Validado en VM QEMU: suite 429 passed / 1 skipped (que pasa aparte con SYS_ADMIN), E2E F01–F18
+21/21 en una ejecución, verify_deployment lab 43/43 y hardened 39/39. Pendiente: imágenes oficiales
+(`scripts/official-images-check.*`), F-09, F-07 parcial y replicación remota del ancla.
+

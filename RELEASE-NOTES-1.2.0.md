@@ -29,7 +29,31 @@ Leyenda:
 | F-13 | Info | RR-05 (cola sin anclar) | Riesgo residual por diseño, documentado |
 | F-14 | Info | Bloqueo por TOTP erróneo | Por diseño |
 | F-15 | Info | La suite en contenedor ya no hereda `ABAC_*` del `.env`. El test de concurrencia tolera CPU lenta y muestra los errores de los hilos | Implementado · **VM: 0 fallos** |
+| R-02 | — | *Nuevo en la validación*: con `cap_drop: [ALL]`, el healthcheck de redis (root) no podía leer `redis_password` y el contenedor quedaba unhealthy | Corregido antes de la entrega (`DAC_READ_SEARCH`) · Verificado en despliegue |
+| R-03 | — | *Nuevo en la validación*: el primer borrador de `official_images_check.py` renderizaba con el nombre de proyecto por defecto y habría reutilizado (y borrado con `down -v`) volúmenes `secureid-core_*` | Corregido antes de la entrega, con una red de seguridad que aborta si algún recurso no lleva el prefijo aislado · Autoprueba con volumen señuelo intacto |
 | R-01 | — | *Nuevo en la validación*: la evidencia puesta en cuarentena por un worker solo la registraba ese worker. Ahora cualquier worker la detecta (mtime del directorio compartido) | Implementado · Probado · Verificado en despliegue |
+
+## Validación (resumen; detalle y evidencias en el paquete B)
+
+| Prueba | Resultado | Entorno |
+|---|---|---|
+| Suite completa (contenedor `tests`) | **430 tests · 429 passed · 0 failed · 0 errors · 1 skipped**. El omitido necesita montar tmpfs y se ejecutó aparte en la VM con `--cap-add SYS_ADMIN`: **1 passed** | VM QEMU, imagen final |
+| Suite completa en el host | **430/430 passed** | Host del sandbox (PostgreSQL + Redis nativos) |
+| E2E F01–F18 en **una** ejecución continua | **21/21 comprobaciones PASS (18 casos)** | VM, HTTPS real, imagen final |
+| `verify_deployment.py` en lab (root + comprobaciones privilegiadas) | 43/43 | VM, build 1 |
+| `verify_deployment.py` en hardened migrado / hardened limpio | 39/39 · 39/39 (ABAC-02 desde la LAN = **SKIP** explícito, F-08) | VM, imagen final |
+| Pentest acotado (regresión) | 23 DEFENDED + 2 INFO de 25. PT-A09 dio VULN por precondición (cuenta bloqueada por PT-A08) y en el re-test quedó DEFENDED | VM, build 1, lab |
+| ENOSPC real (tmpfs de 8 KiB) | 16/16 readiness 503 durante el fallo; 16/16 en 200 tras ampliar el volumen; con la sonda activa sigue en 503 mientras el volumen está lleno, también tras 45 s sin tráfico | VM, imagen final |
+| Backup → pérdida del volumen → restauración | Obsoleto y alterado rechazados (exit 2); válido aplicado; API sana; VALID | VM, imagen final |
+| Bootstrap de admin (hardened limpio y lab→hardened) | 403 hasta MFA + cambio de contraseña; después 200; duplicado rechazado; VALID | VM, imagen final |
+
+Builds en la VM:
+- Build 1: base 1.2.0.
+- Build 2: + R-01.
+- **Build 3 (final)**: + timeout de healthcheck de workers.
+
+Los commits posteriores al build 3 solo cambian
+`scripts/official_images_check.py`, que no entra en la imagen.
 
 ## Cambios operativos
 - Imagen `secureid-core:1.2.0`, API 1.2.0, migración `0003_admin_bootstrap` (no destructiva).
