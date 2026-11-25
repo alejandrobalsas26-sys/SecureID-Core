@@ -186,7 +186,15 @@ def main() -> int:
     dc = ["docker", "compose", "-p", project, "-f", str(iso)]
 
     # 3) build + deploy (lab)
-    b = run([*dc, "--profile", "test", "build"], ev / "build.txt", timeout=3600)
+    # Sequential builds (runtime, then tests) with one retry: parallel multi-target builds can hit a
+    # containerd snapshot race ("parent snapshot … does not exist"), seen in the VM self-test.
+    b = None
+    for attempt in (1, 2):
+        b = run([*dc, "build"], ev / f"build-runtime-{attempt}.txt", timeout=3600)
+        if b.returncode == 0:
+            b = run([*dc, "--profile", "test", "build", "tests"], ev / f"build-tests-{attempt}.txt", timeout=3600)
+        if b.returncode == 0:
+            break
     res("build app + tests (Dockerfile del proyecto" + ("" if a.skip_pull else ", base python:3.13-slim oficial") + ")", "PASS" if b.returncode == 0 else "FAIL",
         b.stderr.strip()[-200:] if b.returncode else "")
     if b.returncode:
