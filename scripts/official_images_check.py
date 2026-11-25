@@ -57,6 +57,14 @@ def run(cmd, out: Path | None = None, timeout=3600, cwd=ROOT, check=False, env=N
     return p
 
 
+_SECRET_LINE = re.compile(r"(?im)^(\s*[A-Z0-9_]*(?:KEY|SECRET|PASSWORD|TOKEN)[A-Z0-9_]*:\s*)(\S.*)$")
+
+
+def redact(text: str) -> str:
+    """Evidence never carries secret overrides that a local .env may inject into the rendered compose."""
+    return _SECRET_LINE.sub(r"\1<redactado>", text)
+
+
 def port_free(port: int) -> bool:
     for host in ("127.0.0.1", "0.0.0.0"):
         with socket.socket() as s:
@@ -167,7 +175,8 @@ def main() -> int:
     # rendering with the default name would make this run reuse — and `down -v` delete — the volumes of an
     # existing `secureid-core` project. (Bug found by the self-test in the VM before release.)
     rendered = run(["docker", "compose", "-p", project, "--profile", "test", "--profile", "maintenance", "-f", "compose.yaml",
-                    "config"], ev / "compose-config-original.txt", env=env)
+                    "config"], env=env)
+    (ev / "compose-config-original.txt").write_text(redact(rendered.stdout + rendered.stderr), encoding="utf-8")
     if rendered.returncode != 0:
         res("compose config", "FAIL", rendered.stderr[-300:])
         return finish(ev, project, a, deployed=False)
@@ -266,8 +275,7 @@ def finish(ev: Path, project: str, a, deployed: bool) -> int:
         res("limpieza", "SKIP", f"--keep: {project} sigue en marcha")
     iso = ev / "compose.isolated.yaml"
     if iso.exists() and not a.keep:  # keep it as evidence, but never with secret overrides from a local .env
-        iso.write_text(re.sub(r"(?im)^(\s*[A-Z0-9_]*(?:KEY|SECRET|PASSWORD|TOKEN)[A-Z0-9_]*:\s*)(\S.*)$",
-                              r"\1<redactado>", iso.read_text(encoding="utf-8")), encoding="utf-8")
+        iso.write_text(redact(iso.read_text(encoding="utf-8")), encoding="utf-8")
     counts = {k: sum(1 for r in RESULTS if r[1] == k) for k in ("PASS", "FAIL", "SKIP")}
     lines = [f"{s}\t{n}\t{i}" for n, s, i in RESULTS]
     (ev / "SUMMARY.tsv").write_text("status\tstep\tinfo\n" + "\n".join(lines) + "\n", encoding="utf-8")
