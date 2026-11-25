@@ -60,6 +60,19 @@ def run(cmd, out: Path | None = None, timeout=3600, cwd=ROOT, check=False, env=N
 _SECRET_LINE = re.compile(r"(?im)^(\s*[A-Z0-9_]*(?:KEY|SECRET|PASSWORD|TOKEN)[A-Z0-9_]*:\s*)(\S.*)$")
 
 
+LAB_IMAGE = "secureid-core:1.2.0"
+
+
+def isolated_image(project: str) -> str:
+    """App image built by this run, under the isolated project's repository: never the lab's tag."""
+    return f"{project}/secureid-core:1.2.0"
+
+
+def image_id(ref: str) -> str:
+    r = run(["docker", "image", "inspect", "-f", "{{.Id}}", ref])
+    return r.stdout.strip() if r.returncode == 0 else ""
+
+
 def redact(text: str) -> str:
     """Evidence never carries secret overrides that a local .env may inject into the rendered compose."""
     return _SECRET_LINE.sub(r"\1<redactado>", text)
@@ -128,6 +141,7 @@ def main() -> int:
 
     stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     project = f"secureid-offval-{stamp.lower()}"
+    app_image = isolated_image(project)
     ev = ROOT / f"official-validation-{stamp}"
     ev.mkdir()
     print(f"# proyecto aislado: {project} · evidencia: {ev}")
@@ -138,6 +152,7 @@ def main() -> int:
     res("Docker Engine accesible", "PASS" if ver.returncode == 0 else "FAIL", ver.stdout.strip() or ver.stderr.strip()[-200:])
     if ver.returncode != 0:
         return finish(ev, project, a, deployed=False)
+    lab_image_before = image_id(LAB_IMAGE)  # the lab's own image must come out of this run untouched (R-04)
 
     # 1) official images: pull + origin/digest
     digests = {}
@@ -183,9 +198,13 @@ def main() -> int:
     text = rendered.stdout.replace("172.30.", prefix + ".")
     text = re.sub(r'(host_ip: 127\.0\.0\.1\n\s+target: 8025\n\s+published: )"?8025"?', rf'\g<1>"{mail}"', text)
     text = re.sub(r"^name: .*$", f"name: {project}", text, flags=re.M)
+    # The app/test images are built under an isolated repository name too: building as `secureid-core:1.2.0`
+    # would re-tag the image an existing lab runs on (R-04, seen in the VM self-test). Base images are only read.
+    text = re.sub(r"^(\s*image:\s*)secureid-core:", rf"\g<1>{app_image.rsplit(':', 1)[0]}:", text, flags=re.M)
     names = re.findall(r"^\s*name:\s*(\S+)\s*$", text, flags=re.M)
     foreign = [n for n in names if not n.startswith(project)]
-    if foreign:  # safety net: never touch resources outside the isolated project
+    foreign += [i for i in re.findall(r"^\s*image:\s*(\S+)\s*$", text, flags=re.M) if i.startswith("secureid-core:")]
+    if foreign:  # safety net: never touch resources (volumes, networks, app images) outside the isolated project
         res("compose aislado: todos los recursos con el prefijo del proyecto aislado", "FAIL", f"ajenos: {foreign}")
         return finish(ev, project, a, deployed=False)
     iso = ev / "compose.isolated.yaml"
@@ -226,7 +245,7 @@ def main() -> int:
         res(f"{svc}{'' if a.skip_pull else ' oficial'} arranca con cap_drop ALL + cap_add mínimo (F-10)", "PASS" if ok else "FAIL", f"cap_add={sorted(added)} health={states.get(svc)}")
 
     ca = ev / "lab-ca.crt"
-    ca.write_text(run(["docker", "run", "--rm", "-v", f"{project}_tls:/t:ro", "--entrypoint", "cat", "secureid-core:1.2.0",
+    ca.write_text(run(["docker", "run", "--rm", "-v", f"{project}_tls:/t:ro", "--entrypoint", "cat", app_image,
                        "/t/ca.crt"]).stdout, encoding="utf-8")
     try:
         ctx = ssl.create_default_context(cafile=str(ca))
@@ -256,10 +275,13 @@ def main() -> int:
 
     # 5) deployment verification
     py = sys.executable
-    v = run([py, "scripts/verify_deployment.py", "--project", project, "--https-port", str(https)],
+    v = run([py, "scripts/verify_deployment.py", "--project", project, "--https-port", str(https), "--image", app_image],
             ev / "verify-deployment.txt", timeout=1800)
     last = [ln for ln in v.stdout.splitlines() if "comprobaciones OK" in ln]
     res("scripts/verify_deployment.py", "PASS" if v.returncode == 0 else "FAIL", last[-1] if last else v.stderr[-200:])
+    after = image_id(LAB_IMAGE)
+    res(f"imagen {LAB_IMAGE} del laboratorio intacta (R-04)", "PASS" if after == lab_image_before else "FAIL",
+        f"antes={lab_image_before or 'ausente'} después={after or 'ausente'}")
     return finish(ev, project, a, deployed=True)
 
 
@@ -270,6 +292,8 @@ def finish(ev: Path, project: str, a, deployed: bool) -> int:
         left = [v for v in run(["docker", "volume", "ls", "-q"]).stdout.split() if v.startswith(project + "_")]
         for v in left:  # e.g. created by a `docker run -v <project>_tls` after the stack was gone
             run(["docker", "volume", "rm", v])
+        for tag in (isolated_image(project), isolated_image(project) + "-test"):  # only our own tags
+            run(["docker", "image", "rm", tag])
         res("limpieza (solo el proyecto aislado)", "PASS" if p.returncode == 0 else "FAIL", project)
     elif deployed:
         res("limpieza", "SKIP", f"--keep: {project} sigue en marcha")

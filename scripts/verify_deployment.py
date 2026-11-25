@@ -88,12 +88,14 @@ def main() -> int:
     ap.add_argument("--project", default="secureid-core")
     ap.add_argument("--https-port", default="443")
     ap.add_argument("--privileged-checks", action="store_true")
+    ap.add_argument("--image", default="secureid-core:1.2.0",
+                    help="imagen de la app usada como utilitaria para leer volúmenes (p. ej. la del proyecto aislado)")
     ap.add_argument("--admin-totp", help="secreto TOTP del admin demo si ya tiene MFA enrolado")
     ap.add_argument("--auditor-totp", help="secreto TOTP del auditor demo si ya tiene MFA enrolado")
     a = ap.parse_args()
     P = a.project
     base = f"https://localhost:{a.https_port}" if a.https_port != "443" else "https://localhost"
-    image = "secureid-core:1.2.0"
+    image = a.image
 
     # ---------------------------------------------------------------- services
     ps = [json.loads(line) for line in sh("docker", "compose", "-p", P, "ps", "-a", "--format", "json").splitlines() if line.strip()]
