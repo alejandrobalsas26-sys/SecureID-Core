@@ -40,6 +40,10 @@ def check(name: str, ok: bool, info: str = "") -> bool:
     return bool(ok)
 
 
+def skip(name: str) -> None:
+    print(f"[SKIP] {name}")
+
+
 def sh(*cmd: str, check_rc: bool = True) -> str:
     r = subprocess.run(cmd, capture_output=True, text=True)
     if check_rc and r.returncode != 0:
@@ -253,8 +257,13 @@ print(json.dumps(res))
             expect = 403 if admin_token else 401
             if not check(f"host LAN emulado {lan_ip} → proxy publicado alcanzable (control positivo)", res["proxy_reachable"]):
                 print("    (sin control positivo, los 'inaccesible' siguientes no son concluyentes)")
-            check(f"host LAN emulado {lan_ip} → /admin/users → {expect} (ABAC-02)", res["admin"] == expect, str(res["admin"]))
-            check(f"host LAN emulado + XFF/X-Real-IP/Forwarded falsos → {expect}", all(x == expect for x in res["spoof"]), str(res["spoof"]))
+            if admin_token:
+                check(f"host LAN emulado {lan_ip} → /admin/users → 403 (ABAC-02)", res["admin"] == expect, str(res["admin"]))
+            else:
+                # VM-AUDIT F-08: without a valid admin token a 401 only proves authentication, not the network rule
+                skip(f"ABAC-02 NO verificado desde la LAN (sin token de admin válido: {res['admin']} = solo autenticación)")
+            if admin_token:
+                check(f"host LAN emulado + XFF/X-Real-IP/Forwarded falsos → {expect}", all(x == expect for x in res["spoof"]), str(res["spoof"]))
             for name, ip, port in targets:
                 check(f"host LAN emulado → {name} directo: inaccesible", res[name] == "inaccesible", res[name])
         finally:

@@ -54,6 +54,11 @@ def _actor(user: User) -> dict:
 
 
 # ------------------------------------------------------------- registration --
+def _is_reserved_demo_address(email: str) -> bool:
+    from app.core.demo import DEMO_DOMAIN
+    return email.strip().lower().endswith("@" + DEMO_DOMAIN)
+
+
 @dataclass(frozen=True)
 class RegistrationOutcome:
     email: str
@@ -68,6 +73,12 @@ def register(db: Session, meta: RequestMeta, email: str, full_name: str, passwor
     if violation:
         raise ServiceError(422, violation)
     pw_hash = passwords.hash_password(password)
+    if _is_reserved_demo_address(email):
+        # VM-AUDIT F-01: the synthetic lab domain is reserved for scripts/seed.py. A self-registered
+        # address there would be indistinguishable from a seeded demo account and makes a hardened
+        # deployment refuse to (re)start (SEC-08 guard). Same uniform outcome as a duplicate.
+        meta.audit_best_effort("auth.register_reserved_domain", "info", details={"attempted_email": email[:254]})
+        return RegistrationOutcome(email, created=False)
     if db.execute(select(User.id).where(User.email == email)).first() is not None:
         meta.audit_best_effort("auth.register_duplicate", "info", details={"attempted_email": email[:254]})
         return RegistrationOutcome(email, created=False)

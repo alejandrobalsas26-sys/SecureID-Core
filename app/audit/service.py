@@ -576,6 +576,9 @@ def _run(ev: AuditEvent | None) -> None:
             if conn is not None:
                 conn.close()
     _note_failure()
+    # VM-AUDIT F-06: same secondary sink as the exception path, so a non-converging write is visible
+    log.critical(canonical({"event": "audit_write_not_converged", "max_steps": _MAX_STEPS,
+                            "audit_event": _fields(occurred_at, ev, details) if ev is not None else None}))
     raise AuditWriteError("la recuperación del ancla no convergió")
 
 

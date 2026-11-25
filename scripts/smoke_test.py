@@ -100,7 +100,7 @@ def main() -> int:
     check("health/ready: BD y Redis OK", st == 200 and all(body["checks"].values()), str(body))
     check("cabeceras de seguridad", hdr.get("x-content-type-options") == "nosniff" and hdr.get("x-frame-options") == "DENY" and "/" not in hdr.get("server", ""))
 
-    email = f"smoke-{secrets.token_hex(4)}@secureid.lab"
+    email = f"smoke-{secrets.token_hex(4)}@secureid-smoke.lab"  # VM-AUDIT F-01: @secureid.lab is reserved
     pw = "Smoke-" + secrets.token_urlsafe(12)
     st, body, _ = c.req("POST", "/api/v1/auth/register", {"email": email, "full_name": "Smoke Test", "password": pw})
     check("registro → 202 respuesta uniforme", st == 202, f"{st} {body}")
