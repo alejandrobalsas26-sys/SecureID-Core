@@ -293,7 +293,7 @@ print(json.dumps(res))
     # VM-AUDIT 1.2.0: PID 1 reaps orphans (F-12) and db/redis run with a minimal capability set (F-10)
     check("app: init (tini) como PID 1", insp["HostConfig"].get("Init") is True)
     for svc, allowed in (("db", {"CHOWN", "DAC_OVERRIDE", "FOWNER", "SETGID", "SETUID"}),
-                         ("redis", {"CHOWN", "SETGID", "SETUID"})):
+                         ("redis", {"CHOWN", "SETGID", "SETUID", "DAC_READ_SEARCH"})):
         hc = json.loads(sh("docker", "inspect", cid(svc)))[0]["HostConfig"]
         added = {c.replace("CAP_", "") for c in (hc.get("CapAdd") or [])}
         check(f"{svc}: cap_drop ALL + cap_add mínimo", "ALL" in (hc.get("CapDrop") or []) and added <= allowed,

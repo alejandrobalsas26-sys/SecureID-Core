@@ -127,9 +127,11 @@ services:
     networks: [backend]
     restart: unless-stopped
     security_opt: ["no-new-privileges:true"]
-    # Mínimos privilegios: chown de /data y bajar a `redis`. PENDIENTE de validar con redis:7-alpine oficial.
+    # Mínimos privilegios: chown de /data y bajar a `redis`; DAC_READ_SEARCH solo para que el healthcheck
+    # (se ejecuta como root) lea /run/secureid/redis_password (10001:10001 0400). Hallado en la VM: sin él,
+    # redis queda unhealthy. PENDIENTE de validar con la imagen oficial redis:7-alpine.
     cap_drop: [ALL]
-    cap_add: [CHOWN, SETGID, SETUID]
+    cap_add: [CHOWN, SETGID, SETUID, DAC_READ_SEARCH]
     mem_limit: 256m
     pids_limit: 100
 
