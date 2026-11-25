@@ -1,0 +1,4 @@
+# docker compose config
+default: OK  servicios: init db migrate mailpit redis app proxy 
+maintenance: OK  servicios: init db migrate mailpit redis app proxy maintenance 
+test: OK

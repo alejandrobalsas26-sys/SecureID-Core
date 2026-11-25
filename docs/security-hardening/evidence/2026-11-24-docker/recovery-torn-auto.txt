@@ -1,0 +1,66 @@
+
+### B1. API detenida; un proceso muere a mitad del append (fragmento parcial)
+$ docker compose -p secureid-verify4 stop app >/dev/null 2>&1; echo 'containers app en ejecución:' $(docker compose -p secureid-verify4 ps -q app | wc -l)
+containers app en ejecución: 0
+[exit=0]
+child[mid_append] run 1 exit=137
+$ maint status
+{
+  "anchor_path": "/var/lib/secureid/anchor/audit-anchors.jsonl",
+  "anchor_size": 3324,
+  "intent": {
+    "kind": "torn",
+    "reason": "fragmento parcial de un append no confirmado",
+    "base": 3128,
+    "size": 3324,
+    "intent": null
+  },
+  "tail_problem": "escritura de ancla pendiente de resolución (intent presente)",
+  "evidence": [
+    {
+      "name": "reconcile-20261124T234927Z-e9382691",
+      "logged": true,
+      "manifest_status": "applied"
+    },
+    {
+      "name": "reconcile-20261124T235116Z-991afbd5",
+      "logged": true,
+      "manifest_status": "applied"
+    }
+  ]
+}
+[exit=0]
+
+### B2. Arranque de la API: reparación automática con evidencia
+$ docker compose -p secureid-verify4 up -d app proxy >/dev/null 2>&1; sleep 15; docker compose -p secureid-verify4 ps --format '{{.Service}}\t{{.Status}}'
+app	Up 20 seconds (healthy)
+db	Up 12 minutes (healthy)
+mailpit	Up 12 minutes
+proxy	Up 4 minutes (healthy)
+redis	Up 12 minutes (healthy)
+[exit=0]
+health/ready = 200
+$ maint status
+{
+  "anchor_path": "/var/lib/secureid/anchor/audit-anchors.jsonl",
+  "anchor_size": 3128,
+  "intent": null,
+  "tail_problem": null,
+  "evidence": [
+    {
+      "name": "reconcile-20261124T234927Z-e9382691",
+      "logged": true,
+      "manifest_status": "applied"
+    },
+    {
+      "name": "reconcile-20261124T235116Z-991afbd5",
+      "logged": true,
+      "manifest_status": "applied"
+    },
+    {
+      "name": "torn-20261124T235200Z-646c68ef-b3128-f196.intent.json",
+      "logged": true
+    }
+  ]
+}
+[exit=0]

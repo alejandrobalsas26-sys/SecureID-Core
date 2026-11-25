@@ -5,8 +5,9 @@
   quarantine-orphan              dry run by default; --confirm applies it
       --operator NAME --ticket ID  [--without-intent] [--confirm]
 
-Inside Docker (the entrypoint loads the secrets):
-  docker compose exec app /srv/scripts/entrypoint.sh python scripts/audit_reconcile.py status
+Inside Docker, independent of the API (works while `app` is stopped or refusing to start):
+  docker compose --profile maintenance run --rm maintenance status
+  docker compose --profile maintenance run --rm maintenance quarantine-orphan --operator X --ticket Y [--confirm]
 Exit codes: 0 ok · 2 refused (nothing changed) · 1 error.
 """
 from __future__ import annotations

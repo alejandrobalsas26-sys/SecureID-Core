@@ -6,6 +6,8 @@ venv
 .pytest_cache
 .env
 .env.*
+# Plantilla sin secretos: solo la usa la etapa `test` (test_env_example_matches_secure_compose_defaults)
+!.env.example
 secrets
 *.pem
 docs

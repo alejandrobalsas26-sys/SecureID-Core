@@ -53,7 +53,7 @@ Si este archivo contradice el enunciado, manda el enunciado.
 13. **Ancla: intent + recuperación** (`app/audit/anchor.py`, `05-anchor-recovery.md`): todo cambio de archivos del ancla
     ocurre con el lock de sesión del escritor retenido (también el borrado post-commit del intent). Solo se repara
     automáticamente un fragmento sin `\n` que sea prefijo estricto de la línea firmada del intent; un huérfano completo
-    **nunca** se descarta solo → `scripts/audit_reconcile.py`. Nunca seguir symlinks (`open_nofollow`). La verificación
+    **nunca** se descarta solo → `scripts/audit_reconcile.py`, que en Docker corre en el servicio `maintenance` (perfil propio, solo depende de `db`, mismos privilegios que `app`). Nunca seguir symlinks (`open_nofollow`). La verificación
     toma el lock solo para fijar el snapshot RR (lock de sesión ANTES de la 1.ª sentencia RR). No añadir cachés por
     metadatos en la ruta de escritura; `anchor_ready_cached()` es solo para readiness.
 13. **IDOR sin canal lateral** (SEC-04): `explain_miss()` hace siempre 1 consulta de clasificación + 1 evento. No añadir

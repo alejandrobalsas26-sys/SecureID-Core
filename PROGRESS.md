@@ -43,6 +43,14 @@ Detalle: `docs/requirements/traceability.md`.
 6. **Fase adversarial:** 12/12 mutaciones detectadas; 3 hallazgos nuevos corregidos (readiness como vector de DoS,
    symlinks en el volumen del ancla, memoria no acotada).
 
+## Hitos de la sesión 4 (integración Docker, 24 nov. 2026)
+1. `audit_reconcile.py` incluido en la imagen de runtime (faltaba en el `Dockerfile`).
+2. Servicio `maintenance` (perfil propio): recuperación con la API detenida o en bucle de reinicio.
+3. `_locked_connection`: 2 defectos reproducidos y corregidos (conexión filtrada si vence el lock; lock de sesión
+   retenido si falla el COMMIT); 6 tests de regresión.
+4. Regresión propia corregida: el primer checkpoint fallaba si el directorio del ancla no existía (entornos nuevos).
+5. `.env.example` incluido solo en la etapa `test` (un test de `b464c28` fallaba dentro del contenedor).
+
 ## Resultados de pruebas (ejecutadas de verdad)
 | Prueba | Resultado |
 |---|---|
@@ -56,6 +64,11 @@ Detalle: `docs/requirements/traceability.md`.
 | **24 nov.** `./scripts/dev_stack.sh test` (nativo) sobre la remediación del ancla | **368 passed**, 0 failed (`evidence/2026-11-24/tests-native.txt`) |
 | **24 nov.** crashes reales (`os._exit`) y 3 procesos concurrentes | recuperación automática o rechazo seguro en todos los puntos; ver `05-anchor-recovery.md` §1–§4 |
 | **24 nov.** benchmarks antes/después | `evidence/2026-11-24/bench.md` |
+| **24 nov. (s4)** suite nativa | **374 passed** |
+| **24 nov. (s4)** suite dentro del contenedor (`--profile test run --rm tests`) | **374 passed** |
+| **24 nov. (s4)** `verify_deployment.py --privileged-checks`, despliegue nuevo `secureid-verify4` | **39/39** (antes y después de las recuperaciones) |
+| **24 nov. (s4)** recuperación en Docker con la API detenida | huérfano reconciliado vía `maintenance`; fragmento reparado al arrancar |
+| **24 nov. (s4)** actualización en sitio de `secureid-verify3` (volúmenes de la sesión 2) | datos idénticos (8 usuarios, 50 eventos, 5 checkpoints, SHA-256 del ancla igual); 37/37 + 2 SKIP (MFA sin secretos) |
 
 **No verificado aquí:** imágenes oficiales de Docker Hub (bloqueado), capacidades del nginx oficial, entrega real de
 correo en Mailpit, medición estadística de tiempos en login/reset. De la sesión 3: no se ejecutó dentro de Docker
@@ -69,7 +82,7 @@ correo en Mailpit, medición estadística de tiempos en login/reset. De la sesi�
 3. Decidir la red de gestión: añadir la IP `/32` de la laptop del equipo a `ADMIN_ALLOWED_NETWORKS` (y valorar quitar el gateway, RR-07).
 4. Fase 3: auditoría contra el equipo emparejado. Entregarle la URL https, una credencial estándar y `ca.crt`.
 5. Fase 4: aplicar fixes con `remediation-workflow.md`; asignar responsables en la agenda de la presentación.
-6. En la VM, ensayar una vez `docker compose exec app /srv/scripts/entrypoint.sh python scripts/audit_reconcile.py status` (no verificado en contenedor).
+6. En la VM (imágenes oficiales): `docker compose --profile maintenance run --rm maintenance status` y repetir `verify_deployment.py`.
 
 ## Problemas conocidos / riesgos residuales
 Lista completa y razonada en `docs/security-hardening/README.md` §6 (RR-01…RR-11). Los más relevantes:

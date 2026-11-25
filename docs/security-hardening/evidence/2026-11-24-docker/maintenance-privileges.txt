@@ -1,0 +1,9 @@
+id: uid=10001(app) gid=10001(app) groups=10001(app)
+CapEff:	0000000000000000
+NoNewPrivs:	1
+rootfs: touch: cannot touch '/srv/x': Read-only file system
+admin-secrets: ls: cannot access '/run/secureid-admin': No such file or directory
+mount: /run/secureid ro,relatime,discard,no_prefetch_block_b
+mount: /var/lib/secureid/anchor rw,relatime,discard,no_prefe
+resolve proxy FAIL gaierror
+resolve db 172.30.30.3

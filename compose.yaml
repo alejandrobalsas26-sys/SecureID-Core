@@ -161,6 +161,32 @@ services:
     mem_limit: 512m
     pids_limit: 200
 
+  # Mantenimiento del ancla del audit (05-anchor-recovery.md §4). NO arranca con `up`:
+  #   docker compose --profile maintenance run --rm maintenance status
+  #   docker compose --profile maintenance run --rm maintenance quarantine-orphan --operator X --ticket Y [--confirm]
+  # Funciona con `app` detenida o en bucle de reinicio (solo depende de `db`). Mismos privilegios que la app:
+  # rol de BD secureid_app, volumen del ancla, sin secrets-admin, sin red hacia el proxy ni salida a Internet.
+  maintenance:
+    profiles: ["maintenance"]
+    image: secureid-core:1.1.0
+    pull_policy: never
+    entrypoint: ["/srv/scripts/entrypoint.sh", "python", "/srv/scripts/audit_reconcile.py"]
+    command: ["status"]
+    environment: *app-env
+    volumes:
+      - secrets:/run/secureid:ro
+      - audit-anchor:/var/lib/secureid/anchor
+    depends_on:
+      db: { condition: service_healthy }
+    networks: [backend]
+    read_only: true
+    tmpfs: ["/tmp:size=16m,mode=1777"]
+    healthcheck: { disable: true }
+    restart: "no"
+    <<: *hardening
+    mem_limit: 256m
+    pids_limit: 50
+
   proxy:
     image: nginx:1.27-alpine
     ports:

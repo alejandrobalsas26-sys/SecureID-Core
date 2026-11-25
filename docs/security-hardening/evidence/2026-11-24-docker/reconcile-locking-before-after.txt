@@ -1,0 +1,9 @@
+# _locked_connection — tests nuevos ejecutados AISLADOS contra reconcile.py/service.py de c6c347a
+FAIL  test_lock_timeout_does_not_leak_the_connection
+FAIL  test_failure_after_acquiring_the_lock_releases_it
+PASS  test_database_error_during_analysis_keeps_original_error_and_releases
+PASS  test_refusal_and_apply_failure_release_everything[refused]
+PASS  test_refusal_and_apply_failure_release_everything[apply_oserror]
+PASS  test_status_releases_its_lock
+
+# Después del arreglo: 6/6 passed (y 374/374 en la suite)

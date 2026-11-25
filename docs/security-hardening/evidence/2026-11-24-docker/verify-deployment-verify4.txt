@@ -1,0 +1,71 @@
+# Misma VM, ABAC_WORK_END=23:59 (variable de compose.yaml), con los TOTP enrolados en la 1.ª corrida
+[PASS] init: terminó con código 0
+[PASS] migrate: terminó con código 0
+[PASS] db: healthy
+[PASS] redis: healthy
+[PASS] app: healthy
+[PASS] proxy: healthy
+[PASS] db: sin puertos publicados
+[PASS] redis: sin puertos publicados
+[PASS] app: sin puertos publicados
+[PASS] migrate: sin puertos publicados
+[PASS] proxy publica 443 y 80
+[PASS] mailpit solo en 127.0.0.1
+[PASS] HTTPS con la CA del laboratorio → /health/ready 200
+[PASS] HSTS presente
+[PASS] TLS 1.1 rechazado
+[PASS] HTTP → 301 a HTTPS
+[PASS] admin+MFA desde la propia VM (gateway 172.30.10.1) → 200
+[PASS] auditor: integridad del audit (cadena + checkpoints + ancla)
+    … esperando 61 s (las comprobaciones privilegiadas consumieron el cupo de login por IP)
+    [PASS] health/live 200
+    [PASS] health/ready: BD y Redis OK
+    [PASS] cabeceras de seguridad
+    [PASS] registro → 202 respuesta uniforme
+    [PASS] registro con role=admin → 422 (mass assignment)
+    [PASS] login → access token
+    [PASS] refresh en cookie HttpOnly + SameSite
+    [PASS] cookie con atributo Secure (HTTPS)
+    [PASS] GET /users/me
+    [PASS] refresh rotation → 200
+    [PASS] sin token → 401
+    [PASS] JWT con payload alterado → 401
+    [PASS] JWT alg=none → 401
+    [PASS] employee → /admin/users → 403
+    [PASS] employee → /audit/events → 403
+    [PASS] X-Forwarded-For no eleva acceso → 403
+    [PASS] reset-password no enumera → 202
+    [PASS] login demo ana.finanzas@secureid.lab
+    [PASS] login demo beto.finanzas@secureid.lab
+    [PASS] login demo gerente.finanzas@secureid.lab
+    [PASS] beto crea gasto (requiere horario ABAC-01)
+    [PASS] IDOR: ana lee gasto de beto → 404
+    [PASS] IDOR: ana modifica gasto de beto → 404
+    [PASS] employee no aprueba → 403
+    [PASS] gerente aprueba gasto de su depto → 200
+    [PASS] rate limit /login (6º intento → 429)
+    
+    26/26 comprobaciones OK
+[PASS] smoke test E2E sobre HTTPS
+[PASS] contenedor ajeno → app@backend directo: inaccesible
+[PASS] contenedor ajeno → app@edge directo: inaccesible
+[PASS] contenedor ajeno → db@backend directo: inaccesible
+[PASS] contenedor ajeno → proxy@edge directo: inaccesible
+[PASS] contenedor ajeno → redis@backend directo: inaccesible
+[PASS] host LAN emulado 10.99.0.2 → proxy publicado alcanzable (control positivo)
+[PASS] host LAN emulado 10.99.0.2 → /admin/users → 403 (ABAC-02)
+[PASS] host LAN emulado + XFF/X-Real-IP/Forwarded falsos → 403
+[PASS] host LAN emulado → redis@backend directo: inaccesible
+[PASS] host LAN emulado → db@backend directo: inaccesible
+[PASS] host LAN emulado → app@backend directo: inaccesible
+[PASS] host LAN emulado → app@edge directo: inaccesible
+[PASS] host LAN emulado → proxy@edge directo: inaccesible
+[PASS] app: rootfs de solo lectura
+[PASS] app: no-new-privileges + cap_drop ALL
+[PASS] app: proceso uid 10001
+[PASS] app: CapEff = 0
+[PASS] app: NO monta secretos de administración ni TLS
+[PASS] db: NO monta el ancla externa del audit
+[PASS] app: escritura en /srv denegada
+
+39/39 comprobaciones OK

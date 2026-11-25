@@ -500,15 +500,15 @@ def _session_lock(conn) -> None:
     still held AFTER commit, so the post-commit intent removal is serialised too (an
     unlink outside the lock could delete another worker's in-flight intent)."""
     t = int(get_settings().AUDIT_LOCK_TIMEOUT_MS)
-    acquired = False
     try:
         conn.execute(text(f"SET LOCAL lock_timeout = '{t}ms'"))
         conn.execute(text("SELECT pg_advisory_lock(:k)"), {"k": _ADVISORY_KEY})
-        acquired = True
         conn.commit()
     except BaseException:
-        if acquired:
-            conn.invalidate()  # unknown state: closing the backend releases the lock
+        # Lock possibly granted (e.g. COMMIT lost after the grant): never return this
+        # connection to the pool. Invalidation closes the backend, which releases any
+        # session-level lock it holds; the caller then just closes the connection.
+        conn.invalidate()
         raise
 
 

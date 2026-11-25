@@ -90,16 +90,35 @@ verificarse. La ventana de 60 s por worker para fallos generales de escritura se
 Un huérfano es indistinguible, mirando solo los archivos, de "hubo commit y un atacante con privilegios de BD borró
 el checkpoint". Por eso **nunca se descarta automáticamente**.
 
+La herramienta corre en el servicio **`maintenance`** de `compose.yaml`, que es independiente de la API. Un huérfano
+hace precisamente que `app` se niegue a arrancar y quede en bucle de reinicio, así que `docker compose exec app` no es
+fiable en ese momento. `maintenance` solo depende de `db` (Compose la arranca si hace falta) y nunca arranca con
+`docker compose up`.
+
 ```bash
+# 0. Detener la API (recomendado: no seguir reintentando mientras se investiga). Volúmenes intactos.
+docker compose stop app
 # 1. Diagnóstico (solo lectura)
-docker compose exec app /srv/scripts/entrypoint.sh python scripts/audit_reconcile.py status
+docker compose --profile maintenance run --rm maintenance status
 # 2. Simulación: comprueba las precondiciones, no cambia nada
-docker compose exec app /srv/scripts/entrypoint.sh python scripts/audit_reconcile.py \
+docker compose --profile maintenance run --rm maintenance \
      quarantine-orphan --operator "<nombre>" --ticket "<INC-…>"
-# 3. Aplicar (tras revisar el diagnóstico y conservar logs del contenedor)
-docker compose exec app /srv/scripts/entrypoint.sh python scripts/audit_reconcile.py \
+# 3. Aplicar (tras revisar el diagnóstico y conservar logs: docker compose logs app > incidente.log)
+docker compose --profile maintenance run --rm maintenance \
      quarantine-orphan --operator "<nombre>" --ticket "<INC-…>" --confirm
+# 4. Reanudar y comprobar
+docker compose up -d app proxy
+docker compose --profile maintenance run --rm maintenance status   # evidence: logged=true
 ```
+
+**Privilegios del servicio `maintenance`** (comprobados en el contenedor, `evidence/2026-11-24-docker/maintenance-privileges.txt`):
+- Los mismos que `app`: uid 10001, `CapEff=0`, `no-new-privileges`, raíz de solo lectura y rol de BD `secureid_app`.
+- Monta `secrets` en `ro` y el volumen del ancla en `rw`, y **no** monta `secrets-admin`.
+- Solo está en la red `backend` (no alcanza el proxy ni sale a Internet) y no tiene healthcheck.
+- Necesita la BD disponible: si `db` no arranca, la recuperación no es posible (eso es otro incidente).
+
+Con la API sana, `docker compose exec app /srv/scripts/entrypoint.sh python /srv/scripts/audit_reconcile.py status`
+también funciona (el script está en la imagen de runtime desde esta versión).
 
 **Precondiciones**, todas obligatorias; si falla cualquiera, sale con código 2 y no cambia nada:
 - El huérfano es exactamente la última línea, tiene firma Ed25519 válida de esta clave y encadena con el último
@@ -187,14 +206,21 @@ contención del GIL de Python con el escaneo, no al lock: con el verificador en 
 
 ## 8. Qué se verificó y qué no
 
-- **Verificado:**
-  - Ejecución nativa con PostgreSQL 16 y Redis 7 aislados (BD `secureid_test` para la suite; BD `secureid` de
-    laboratorio desechable para PoCs y benchmarks).
+- **Verificado (nativo):**
+  - PostgreSQL 16 y Redis 7 aislados (BD `secureid_test` para la suite; BD `secureid` de laboratorio desechable para
+    PoCs y benchmarks).
   - Crashes reales mediante procesos hijos que mueren con `os._exit(137)`.
   - Concurrencia real con 3 procesos.
-- **No verificado aquí:**
-  - Docker y las imágenes oficiales (no hay Docker en este entorno).
-  - `docker compose exec` de la herramienta dentro del contenedor (sí se ejecutó la misma herramienta en nativo).
-  - Comportamiento con `ENOSPC` real de un volumen lleno: se inyectó en las llamadas al sistema.
-  - Durabilidad ante corte de energía real.
-  - Uvicorn con 2 workers sobre el contenedor: se emuló con procesos independientes.
+- **Verificado en Docker** (24 nov., `evidence/2026-11-24-docker/`), con las **imágenes sustitutas locales** de
+  `docker/verify/`:
+  - La suite completa dentro del contenedor.
+  - `verify_deployment.py` 39/39 en un despliegue nuevo, antes y después de las recuperaciones.
+  - Huérfano reconciliado con la API **detenida** mediante el servicio `maintenance`.
+  - Fragmento parcial reparado automáticamente al arrancar.
+  - Actualización en sitio sobre los volúmenes existentes de otro despliegue sin pérdida de datos.
+  - *Corrección:* la ronda anterior decía "no hay Docker en este entorno"; en realidad el daemon estaba detenido.
+- **No verificado:**
+  - Imágenes **oficiales** de Docker Hub (bloqueado aquí).
+  - `ENOSPC` real de un volumen lleno: se inyectó en las llamadas al sistema.
+  - Corte de energía real.
+  - Las MFA del despliegue antiguo `secureid-verify3`: sus secretos TOTP no se conservaron, así que salen 2 SKIP.

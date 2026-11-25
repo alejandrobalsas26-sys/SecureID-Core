@@ -1,0 +1,129 @@
+
+### A0. Estado inicial
+$ docker compose -p secureid-verify4 ps --format '{{.Service}}\t{{.Status}}'
+app	Up About a minute (healthy)
+db	Up 10 minutes (healthy)
+mailpit	Up 10 minutes
+proxy	Up 2 minutes (healthy)
+redis	Up 10 minutes (healthy)
+[exit=0]
+$ maint status
+{
+  "anchor_path": "/var/lib/secureid/anchor/audit-anchors.jsonl",
+  "anchor_size": 3128,
+  "intent": null,
+  "tail_problem": null,
+  "evidence": [
+    {
+      "name": "reconcile-20261124T234927Z-e9382691",
+      "logged": true,
+      "manifest_status": "applied"
+    }
+  ]
+}
+[exit=0]
+
+### A1. Un worker muere entre fsync(ancla) y commit (os._exit(137))
+child[after_anchor_fsync] run 1 exit=137
+health/ready (API en marcha, estado compartido) = 503
+login VÁLIDO (requiere escribir el audit)       = 503
+
+### A2. Reinicio de la API: el guard de arranque se niega (huérfano)
+$ docker compose -p secureid-verify4 restart app >/dev/null 2>&1; sleep 12; docker compose -p secureid-verify4 ps app --format '{{.Service}}\t{{.Status}}'
+app	Up 5 seconds (health: starting)
+[exit=0]
+$ docker compose -p secureid-verify4 logs --no-log-prefix app 2>&1 | grep -m1 '^RuntimeError: Ancla' | cut -c1-200
+RuntimeError: Ancla de auditoría inconsistente: ancla externa requiere reconciliación del operador (orphan): línea firmada completa sin checkpoint en BD (commit no confirmado); requiere revisión d
+[exit=0]
+$ docker inspect -f 'RestartCount={{.RestartCount}} Running={{.State.Running}} ExitCode={{.State.ExitCode}}' secureid-verify4-app-1
+RestartCount=1 Running=true ExitCode=0
+[exit=0]
+
+### A3. API DETENIDA por completo
+$ docker compose -p secureid-verify4 stop app >/dev/null 2>&1; docker compose -p secureid-verify4 ps app --format '{{.Service}}\t{{.Status}}' ; echo 'containers app en ejecución:' $(docker compose -p secureid-verify4 ps -q app | wc -l)
+containers app en ejecución: 0
+[exit=0]
+health/ready a través del proxy = 502
+
+### A4. Mantenimiento con la API detenida: diagnóstico
+$ maint status
+{
+  "anchor_path": "/var/lib/secureid/anchor/audit-anchors.jsonl",
+  "anchor_size": 3520,
+  "intent": {
+    "kind": "orphan",
+    "reason": "línea firmada completa sin checkpoint en BD (commit no confirmado)",
+    "base": 3128,
+    "size": 3520,
+    "intent": null
+  },
+  "tail_problem": "escritura de ancla pendiente de resolución (intent presente)",
+  "evidence": [
+    {
+      "name": "reconcile-20261124T234927Z-e9382691",
+      "logged": true,
+      "manifest_status": "applied"
+    }
+  ]
+}
+[exit=0]
+
+### A5. Simulación (sin cambios)
+$ maint quarantine-orphan --operator lab-operator --ticket INC-2026-1124
+{
+  "dry_run": true,
+  "orphan_checkpoint_id": 10,
+  "orphan_last_audit_id": 85,
+  "orphan_signature": "4v48B96zrLH35+IpPmXyObzRr+FTOV1SXo3b8EqfzpQw1X6xWfI0ePQ5I/gioZ8Zq38hPmZPL7Zl9ih7kvR4AQ==",
+  "anchor_size": 3520,
+  "prefix_len": 3128,
+  "original_sha256": "ca2dc6c9bb5260ffde7f62e97d486a7b70d57ba5a295741b6567defd65b31859",
+  "intent_corroborated": true
+}
+[exit=0]
+
+### A6. Aplicar
+$ maint quarantine-orphan --operator lab-operator --ticket INC-2026-1124 --confirm
+{
+  "dry_run": false,
+  "evidence": "reconcile-20261124T235116Z-991afbd5",
+  "orphan_checkpoint_id": 10,
+  "orphan_last_audit_id": 85,
+  "orphan_signature": "4v48B96zrLH35+IpPmXyObzRr+FTOV1SXo3b8EqfzpQw1X6xWfI0ePQ5I/gioZ8Zq38hPmZPL7Zl9ih7kvR4AQ==",
+  "anchor_size": 3520,
+  "prefix_len": 3128,
+  "original_sha256": "ca2dc6c9bb5260ffde7f62e97d486a7b70d57ba5a295741b6567defd65b31859",
+  "intent_corroborated": true
+}
+[exit=0]
+
+### A7. Arranque de la API y verificación
+$ docker compose -p secureid-verify4 up -d app proxy >/dev/null 2>&1; sleep 15; docker compose -p secureid-verify4 ps --format '{{.Service}}\t{{.Status}}'
+app	Up 20 seconds (healthy)
+db	Up 11 minutes (healthy)
+mailpit	Up 11 minutes
+proxy	Up 3 minutes (healthy)
+redis	Up 11 minutes (healthy)
+[exit=0]
+health/ready = 200
+login VÁLIDO = 200
+$ maint status
+{
+  "anchor_path": "/var/lib/secureid/anchor/audit-anchors.jsonl",
+  "anchor_size": 3128,
+  "intent": null,
+  "tail_problem": null,
+  "evidence": [
+    {
+      "name": "reconcile-20261124T234927Z-e9382691",
+      "logged": true,
+      "manifest_status": "applied"
+    },
+    {
+      "name": "reconcile-20261124T235116Z-991afbd5",
+      "logged": true,
+      "manifest_status": "applied"
+    }
+  ]
+}
+[exit=0]

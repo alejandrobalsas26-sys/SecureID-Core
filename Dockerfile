@@ -12,7 +12,8 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY alembic.ini ./
 COPY migrations ./migrations
 COPY app ./app
-COPY scripts/entrypoint.sh scripts/generate_secrets.py scripts/seed.py scripts/prepare_test_db.py ./scripts/
+COPY scripts/entrypoint.sh scripts/generate_secrets.py scripts/seed.py scripts/prepare_test_db.py \
+     scripts/audit_reconcile.py ./scripts/
 RUN chmod 0555 scripts/*.sh scripts/*.py && chown -R root:root /srv && chmod -R a-w /srv
 USER 10001:10001
 EXPOSE 8000
@@ -27,6 +28,7 @@ USER 0:0
 COPY requirements-dev.txt ./
 RUN pip install --no-cache-dir -r requirements-dev.txt
 COPY tests ./tests
+COPY .env.example ./
 COPY scripts/smoke_test.py ./scripts/
 HEALTHCHECK NONE
 CMD ["test"]

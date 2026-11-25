@@ -25,6 +25,7 @@ logged automatically by the next audit writer / startup (``reconcile_event_if_ap
 from __future__ import annotations
 
 import json
+import logging
 import os
 import secrets
 from datetime import datetime, timezone
@@ -41,6 +42,7 @@ from app.db.session import get_engine, get_sessionmaker
 from app.models.audit import AuditCheckpoint, AuditLog
 
 MANIFEST = "manifest.json"
+log = logging.getLogger("secureid.audit.reconcile")
 
 
 class ReconcileRefused(Exception):
@@ -179,12 +181,36 @@ def _apply(a: dict[str, Any], operator: str, ticket: str) -> dict[str, Any]:
 
 
 def _locked_connection():
+    """Dedicated connection holding the session-level writer lock.
+
+    On ANY failure while locking, the connection is invalidated (backend closed ⇒ a lock
+    granted just before the failure is released) and closed: nothing leaks to the pool."""
     conn = get_engine().connect()
-    t = int(get_settings().AUDIT_LOCK_TIMEOUT_MS)
-    conn.execute(text(f"SET LOCAL lock_timeout = '{t}ms'"))
-    conn.execute(text("SELECT pg_advisory_lock(:k)"), {"k": svc._ADVISORY_KEY})
-    conn.commit()
+    try:
+        svc._session_lock(conn)
+    except BaseException:
+        conn.close()
+        raise
     return conn
+
+
+def _release(conn) -> None:
+    """Release lock + connection on every path without masking the caller's exception.
+
+    Rolls back first (a failed statement leaves the transaction aborted, and an unlock
+    issued inside it would fail). If the unlock still fails, ``_session_unlock`` has
+    invalidated the connection, which releases the lock server-side; that is logged,
+    not raised, so the original error (if any) is the one the operator sees."""
+    try:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        svc._session_unlock(conn)
+    except Exception as exc:  # lock already released by invalidation
+        log.warning("reconcile: unlock failed (%s); connection invalidated, lock released", type(exc).__name__)
+    finally:
+        conn.close()
 
 
 def quarantine_orphan(operator: str, ticket: str, allow_without_intent: bool = False,
@@ -199,10 +225,7 @@ def quarantine_orphan(operator: str, ticket: str, allow_without_intent: bool = F
                 return {"dry_run": True, **_summary(a)}
             result = _apply(a, operator.strip(), ticket.strip())
     finally:
-        try:
-            svc._session_unlock(conn)
-        finally:
-            conn.close()
+        _release(conn)
     svc.flush_recovery_evidence()  # chain event audit.anchor_orphan_quarantined
     return {"dry_run": False, **result}
 

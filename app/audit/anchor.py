@@ -250,6 +250,7 @@ def write_intent(entry: dict[str, Any], base: int) -> dict[str, Any]:
     tmp = target + ".tmp"
     data = canonical(intent).encode()
     try:
+        ensure_anchor_dir()
         try:
             os.unlink(tmp)  # stale temp or planted link: removed, never followed
         except FileNotFoundError:
@@ -323,6 +324,13 @@ def truncate_to(base: int) -> None:
             raise OSError(5, "no se pudo truncar el fragmento del ancla")
     finally:
         os.close(fd)
+
+
+def ensure_anchor_dir() -> None:
+    d = anchor_dir()
+    if not os.path.isdir(d):
+        os.makedirs(d, mode=0o750, exist_ok=True)
+        fsync_dir(os.path.dirname(os.path.abspath(d)))
 
 
 # ------------------------------------------------------------- quarantine ---
