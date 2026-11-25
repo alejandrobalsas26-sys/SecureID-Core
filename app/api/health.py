@@ -2,7 +2,7 @@ from fastapi import APIRouter
 from fastapi.responses import JSONResponse
 from sqlalchemy import text
 
-from app.audit.service import anchor_ready_cached, writer_status
+from app.audit.service import audit_readiness
 from app.auth.ratelimit import ping
 from app.db.session import get_engine
 
@@ -16,6 +16,12 @@ def live() -> dict:
 
 @router.get("/ready", name="health:ready")
 def ready():
+    """Readiness = the instance can serve AUDITED requests (fail-closed writes).
+
+    audit_writer is false when (F-05): any worker recorded a real audit write failure in the
+    last AUDIT_FAILURE_WINDOW_SECONDS (shared through Redis, cleared early by a durable
+    checkpoint), the anchor volume is low on space or not writable, or anchor and database
+    disagree. Only a coarse reason code is returned (public endpoint)."""
     checks = {"database": False, "redis": False}
     try:
         with get_engine().connect() as conn:
@@ -24,7 +30,14 @@ def ready():
     except Exception:
         pass
     checks["redis"] = ping()
-    anchor_ok = anchor_ready_cached() if checks["database"] else False
-    checks["audit_writer"] = writer_status()["healthy"] and anchor_ok
-    ok = all(checks.values())
-    return JSONResponse({"status": "ready" if ok else "not_ready", "checks": checks}, status_code=200 if ok else 503)
+    reason = None
+    if checks["database"] and checks["redis"]:
+        ok, reason = audit_readiness()
+    else:
+        ok, reason = False, "dependency_unavailable"
+    checks["audit_writer"] = ok
+    ready_ = all(checks.values())
+    body = {"status": "ready" if ready_ else "not_ready", "checks": checks}
+    if not ok:
+        body["audit_reason"] = reason
+    return JSONResponse(body, status_code=200 if ready_ else 503)

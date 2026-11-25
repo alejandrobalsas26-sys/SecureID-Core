@@ -64,7 +64,7 @@ ENDPOINT_POLICIES: dict[str, EndpointPolicy] = {
 }
 
 # Framework-provided documentation routes (not APIRoute). Toggled by ENABLE_DOCS.
-PUBLIC_SYSTEM_ROUTES = frozenset({"openapi", "swagger_ui_html", "swagger_ui_redirect", "redoc_html"})
+PUBLIC_SYSTEM_ROUTES = frozenset({"openapi", "swagger_ui_html", "swagger_ui_asset", "swagger_ui_redirect", "redoc_html"})
 
 
 class RegistryError(RuntimeError):

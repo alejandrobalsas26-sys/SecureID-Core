@@ -43,6 +43,7 @@ _TAIL_CHUNK = 8192
 MAX_LINE = 64 * 1024  # real lines are ~400 bytes; longer ⇒ treated as corrupt (bounded memory)
 QUARANTINE_RE = re.compile(r"^(torn|aborted)-(\d{8}T\d{6}Z)-([0-9a-f]{8})-b(\d+)-f(\d+)\.intent\.json$")
 RECONCILE_RE = re.compile(r"^reconcile-(\d{8}T\d{6}Z)-([0-9a-f]{8})$")
+RESTORE_RE = re.compile(r"^restore-(\d{8}T\d{6}Z)-([0-9a-f]{8})$")  # app/audit/backup.py
 
 
 class AnchorStateError(Exception):

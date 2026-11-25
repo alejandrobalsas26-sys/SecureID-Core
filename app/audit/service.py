@@ -100,6 +100,111 @@ def _note_failure(kind: str = "failures") -> None:
         _stats[kind] += 1
         _stats["last_failure_ts" if kind == "failures" else "last_anchor_failure_ts"] = time.time()
     _invalidate_ready()
+    _publish_degraded("anchor" if kind == "anchor_failures" else "write")
+
+
+# ------------------------------------------ shared writer health (F-05) ---
+# A real write failure in ANY worker/process marks the writer degraded for every worker:
+# the flag lives in Redis (same instance as rate limiting) with a TTL, so it is never
+# sticky. "anchor" failures (ENOSPC/EACCES/IO on the anchor volume) are only cleared
+# early by a later DURABLE checkpoint (append+fsync+commit): the 9 out of 10 writes that
+# do not touch the anchor must not hide a full anchor volume. "write" failures (DB, lock
+# timeout) are cleared by any later successful write.
+_DEGRADED_KEY = "audit:writer:degraded"
+_clear_state = {"last_check": 0.0}
+
+
+def _redis():
+    from app.auth.ratelimit import get_redis
+    return get_redis()
+
+
+def _publish_degraded(kind: str) -> None:
+    window = get_settings().AUDIT_FAILURE_WINDOW_SECONDS
+    if window <= 0:
+        return
+    value = canonical({"kind": kind, "ts": round(time.time(), 3), "pid": os.getpid()})
+    try:
+        r = _redis()
+        if kind == "anchor":
+            r.set(_DEGRADED_KEY, value, ex=window)
+        elif not r.set(_DEGRADED_KEY, value, ex=window, nx=True):
+            r.expire(_DEGRADED_KEY, window)  # keep an existing "anchor" record, refresh its window
+    except Exception:  # Redis down ⇒ readiness reports redis=false anyway
+        log.warning(canonical({"event": "audit_degraded_flag_unavailable", "kind": kind}))
+
+
+def _clear_degraded(durable_checkpoint: bool) -> None:
+    now = time.monotonic()
+    if not durable_checkpoint and now - _clear_state["last_check"] < 1.0:
+        return  # at most one Redis round trip per second per worker on the hot path
+    _clear_state["last_check"] = now
+    try:
+        r = _redis()
+        raw = r.get(_DEGRADED_KEY)
+        if raw is None:
+            return
+        if durable_checkpoint or json.loads(raw).get("kind") != "anchor":
+            r.delete(_DEGRADED_KEY)
+            _invalidate_ready()
+    except Exception:
+        pass
+
+
+def shared_writer_degraded() -> dict[str, Any] | None:
+    """Failure record published by any worker within the window, or None. Raises if Redis
+    is unreachable (the caller reports not_ready)."""
+    raw = _redis().get(_DEGRADED_KEY)
+    if raw is None:
+        return None
+    try:
+        rec = json.loads(raw)
+        return rec if isinstance(rec, dict) else {"kind": "unknown"}
+    except ValueError:
+        return {"kind": "unknown"}
+
+
+# ------------------------------------- bounded, sanitised secondary sink ---
+_sink_lock = threading.Lock()
+_sink = {"window_start": float("-inf"), "count": 0, "suppressed": {}}
+
+
+def _mask_email(v: Any) -> Any:
+    if not isinstance(v, str) or "@" not in v:
+        return v
+    local, _, domain = v.rpartition("@")
+    return (local[:1] or "?") + "***@" + domain
+
+
+def _sink_fields(occurred_at: datetime, ev: AuditEvent, details: dict[str, Any]) -> dict[str, Any]:
+    """Audit event for stdout: no e-mail addresses in clear (F-07); details already sanitised."""
+    f = _fields(occurred_at, ev, details)
+    f["actor_email"] = _mask_email(f["actor_email"])
+    f["details"] = {k: (_mask_email(v) if "email" in k.lower() else v) for k, v in (details or {}).items()}
+    return f
+
+
+def _secondary_sink(payload: dict[str, Any]) -> None:
+    """CRITICAL line per failed write, at most AUDIT_FAILURE_LOG_BURST per worker per minute;
+    the rest are summarised (count per event type) when the next window opens (F-07)."""
+    burst = get_settings().AUDIT_FAILURE_LOG_BURST
+    now = time.monotonic()
+    with _sink_lock:
+        summary = None
+        if now - _sink["window_start"] >= 60:
+            if _sink["suppressed"]:
+                summary = dict(_sink["suppressed"])
+            _sink.update(window_start=now, count=0, suppressed={})
+        _sink["count"] += 1
+        emit = _sink["count"] <= burst
+        if not emit:
+            et = (payload.get("audit_event") or {}).get("event_type") or payload.get("event")
+            _sink["suppressed"][et] = _sink["suppressed"].get(et, 0) + 1
+    if summary:
+        log.critical(canonical({"event": "audit_secondary_sink_suppressed", "window_s": 60,
+                                "total": sum(summary.values()), "by_event_type": summary}))
+    if emit:
+        log.critical(canonical(payload))
 
 
 _ready_lock = threading.Lock()
@@ -398,7 +503,7 @@ def _settle(db: Session) -> bool:
 
 # ---------------------------------------------------- recovery evidence ---
 RECOVERY_EVENTS = {"torn": "audit.anchor_torn_repaired", "aborted": "audit.anchor_write_aborted",
-                   "reconcile": "audit.anchor_orphan_quarantined"}
+                   "reconcile": "audit.anchor_orphan_quarantined", "restore": "audit.anchor_restored"}
 
 
 def _evidence_logged(db: Session, name: str) -> bool:
@@ -435,6 +540,11 @@ def _next_unlogged_evidence(db: Session) -> AuditEvent | None:
         if anchor.RECONCILE_RE.match(name) and not _evidence_logged(db, name):
             from app.audit.reconcile import reconcile_event_if_applied
             ev = reconcile_event_if_applied(name)
+            if ev is not None:
+                return ev
+        if anchor.RESTORE_RE.match(name) and not _evidence_logged(db, name):
+            from app.audit.backup import restore_event_if_applied
+            ev = restore_event_if_applied(name)
             if ev is not None:
                 return ev
     return None
@@ -550,6 +660,7 @@ def _run(ev: AuditEvent | None) -> None:
             db.commit()
             if wrote_intent:
                 _clear_intent_after_commit()  # still under the session lock
+            _clear_degraded(durable_checkpoint=wrote_intent)
             if item is None:
                 return
         except Exception as exc:
@@ -561,8 +672,8 @@ def _run(ev: AuditEvent | None) -> None:
             _note_failure()
             if ev is not None:
                 # Secondary sink: the sanitised event goes to stdout so it is not lost entirely.
-                log.critical(canonical({"event": "audit_write_failed", "error": type(exc).__name__,
-                                        "audit_event": _fields(occurred_at, ev, details)}))
+                _secondary_sink({"event": "audit_write_failed", "error": type(exc).__name__,
+                                 "audit_event": _sink_fields(occurred_at, ev, details)})
             cause = f": {exc}" if isinstance(exc, (AuditWriteError, AnchorStateError)) else ""
             raise AuditWriteError(f"audit write failed: {type(exc).__name__}{cause}") from exc
         finally:
@@ -577,8 +688,8 @@ def _run(ev: AuditEvent | None) -> None:
                 conn.close()
     _note_failure()
     # VM-AUDIT F-06: same secondary sink as the exception path, so a non-converging write is visible
-    log.critical(canonical({"event": "audit_write_not_converged", "max_steps": _MAX_STEPS,
-                            "audit_event": _fields(occurred_at, ev, details) if ev is not None else None}))
+    _secondary_sink({"event": "audit_write_not_converged", "max_steps": _MAX_STEPS,
+                     "audit_event": _sink_fields(occurred_at, ev, details) if ev is not None else None})
     raise AuditWriteError("la recuperación del ancla no convergió")
 
 
@@ -817,6 +928,58 @@ def anchor_consistent(db: Session) -> bool:
         return _tail_problem(db, count_lines=True) is None
     except Exception:
         return False
+
+
+def anchor_storage_problem() -> str | None:
+    """F-05 proactive probe, no write: free space on the anchor volume and write access to
+    the anchor file and its directory (the intent is created there). Shared state (the
+    filesystem), so every worker reports the same; recovers as soon as the cause is gone."""
+    s = get_settings()
+    d = anchor.anchor_dir()
+    try:
+        st = os.statvfs(d)
+    except OSError:
+        return "anchor_unavailable"
+    if s.AUDIT_ANCHOR_MIN_FREE_BYTES and st.f_bavail * st.f_frsize < s.AUDIT_ANCHOR_MIN_FREE_BYTES:
+        return "anchor_low_space"
+    if not os.access(d, os.W_OK | os.X_OK):
+        return "anchor_not_writable"
+    try:
+        os.close(anchor.open_nofollow(anchor.anchor_path(), os.O_WRONLY | os.O_APPEND))
+    except FileNotFoundError:
+        pass  # absence is judged by anchor_consistent (checkpoints in DB ⇒ inconsistent)
+    except (OSError, AnchorStateError):
+        return "anchor_not_writable"
+    return None
+
+
+def anchor_ready_detail() -> tuple[bool, str | None]:
+    """Cached (per worker, AUDIT_READY_CACHE_SECONDS) storage probe + anchor/DB consistency."""
+    ttl = get_settings().AUDIT_READY_CACHE_SECONDS
+    with _ready_lock:
+        if time.monotonic() - _ready["ts"] < ttl:
+            return bool(_ready["ok"]), _ready.get("reason")
+        reason = anchor_storage_problem()
+        if reason is None:
+            try:
+                with get_sessionmaker()() as db:
+                    if not anchor_consistent(db):
+                        reason = "anchor_inconsistent"
+            except Exception:
+                reason = "anchor_inconsistent"
+        _ready.update(ts=time.monotonic(), ok=reason is None, reason=reason)
+        return reason is None, reason
+
+
+def audit_readiness() -> tuple[bool, str | None]:
+    """/health/ready: shared failure flag (any worker, real writes) + cached probes."""
+    try:
+        rec = shared_writer_degraded()
+    except Exception:
+        return False, "shared_state_unavailable"
+    if rec is not None:
+        return False, f"recent_{rec.get('kind', 'write')}_failure"
+    return anchor_ready_detail()
 
 
 def anchor_ready_cached() -> bool:

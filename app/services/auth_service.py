@@ -24,6 +24,7 @@ from app.auth.tokens import (
     revoked_by_cutoff,
 )
 from app.core.config import get_settings
+from app.core.demo import is_reserved_demo_email
 from app.core.errors import ServiceError
 from app.models.token import PasswordResetToken, RefreshToken
 from app.models.user import User
@@ -54,11 +55,6 @@ def _actor(user: User) -> dict:
 
 
 # ------------------------------------------------------------- registration --
-def _is_reserved_demo_address(email: str) -> bool:
-    from app.core.demo import DEMO_DOMAIN
-    return email.strip().lower().endswith("@" + DEMO_DOMAIN)
-
-
 @dataclass(frozen=True)
 class RegistrationOutcome:
     email: str
@@ -73,7 +69,7 @@ def register(db: Session, meta: RequestMeta, email: str, full_name: str, passwor
     if violation:
         raise ServiceError(422, violation)
     pw_hash = passwords.hash_password(password)
-    if _is_reserved_demo_address(email):
+    if is_reserved_demo_email(email):
         # VM-AUDIT F-01: the synthetic lab domain is reserved for scripts/seed.py. A self-registered
         # address there would be indistinguishable from a seeded demo account and makes a hardened
         # deployment refuse to (re)start (SEC-08 guard). Same uniform outcome as a duplicate.
@@ -140,6 +136,10 @@ def login(db: Session, meta: RequestMeta, email: str, password: str) -> LoginRes
     if not user.is_active:
         db.commit()
         meta.audit_best_effort("auth.login_failed", "failure", reason="account_disabled", **_actor(user))
+        raise ServiceError(401, INVALID_CREDENTIALS)
+    if user.bootstrap_expires_at is not None and user.bootstrap_expires_at <= _now():
+        db.commit()
+        meta.audit_best_effort("auth.login_failed", "failure", reason="bootstrap_expired", **_actor(user))
         raise ServiceError(401, INVALID_CREDENTIALS)
 
     user.failed_login_count = 0
@@ -317,10 +317,20 @@ def change_password(db: Session, meta: RequestMeta, user_id: uuid.UUID, current:
         raise ServiceError(422, violation)
     if passwords.verify_password(user.password_hash, new):
         raise ServiceError(422, "La nueva contraseña debe ser distinta de la actual")
+    completing_bootstrap = user.bootstrap_expires_at is not None
+    if completing_bootstrap and not user.mfa_enabled:
+        # F-02: the temporary credential is only replaced once a second factor exists, so the
+        # account can never end up with a long-lived password and no MFA.
+        db.commit()
+        raise ServiceError(409, "Enrole y confirme MFA antes de reemplazar la contraseña de arranque")
     user.password_hash = passwords.hash_password(new)
     user.password_changed_at = _now()
     revoke_all_sessions(db, user.id)
     meta.audit("auth.password_changed", "success", **_actor(user))
+    if completing_bootstrap:
+        user.bootstrap_expires_at = None
+        meta.audit("admin.bootstrap_completed", "success", **_actor(user),
+                   reason="MFA enrolado y credencial temporal reemplazada; acceso privilegiado habilitado")
     db.commit()
 
 

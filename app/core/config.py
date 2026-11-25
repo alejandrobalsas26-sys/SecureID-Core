@@ -65,6 +65,18 @@ class Settings(BaseSettings):
     AUDIT_VERIFY_MAX_SECONDS: int = Field(default=300, ge=10, le=3600)
     # Readiness memoises the (locked) anchor check per worker: bounded cost under request floods.
     AUDIT_READY_CACHE_SECONDS: float = Field(default=2.0, ge=0, le=30)
+    # F-05: a real audit write failure in ANY worker marks the writer degraded for this window
+    # (shared through Redis); a later durable checkpoint clears it early. 0 disables the window.
+    AUDIT_FAILURE_WINDOW_SECONDS: int = Field(default=30, ge=0, le=3600)
+    # F-05: proactive readiness probe — free bytes required on the anchor volume (0 = disabled).
+    AUDIT_ANCHOR_MIN_FREE_BYTES: int = Field(default=65536, ge=0, le=1 << 30)
+    # F-07: CRITICAL secondary-sink lines per worker per minute before they are summarised.
+    AUDIT_FAILURE_LOG_BURST: int = Field(default=20, ge=1, le=10_000)
+    # F-03: operator backups of the external anchor (maintenance service only).
+    AUDIT_BACKUP_DIR: str = "/var/lib/secureid/anchor-backups"
+    # F-02: first-administrator bootstrap (maintenance service only).
+    BOOTSTRAP_DIR: str = "/var/lib/secureid/bootstrap"
+    BOOTSTRAP_TTL_HOURS: int = Field(default=24, ge=1, le=168)
 
     # --- JWT ---
     JWT_ISSUER: str = "secureid-core"
@@ -162,6 +174,8 @@ class Settings(BaseSettings):
                 raise ValueError("Perfil hardened exige ENABLE_DOCS=false")
             if not self.PUBLIC_BASE_URL.startswith("https://"):
                 raise ValueError("Perfil hardened exige PUBLIC_BASE_URL https://")
+            if not self.REQUIRE_MFA_FOR_PRIVILEGED:
+                raise ValueError("Perfil hardened exige REQUIRE_MFA_FOR_PRIVILEGED=true")
         return self
 
     # --- Derived helpers ---

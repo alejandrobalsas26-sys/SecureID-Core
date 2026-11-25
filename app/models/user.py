@@ -30,6 +30,8 @@ class User(Base):
     mfa_secret_enc: Mapped[bytes | None] = mapped_column(LargeBinary)
     mfa_pending_secret_enc: Mapped[bytes | None] = mapped_column(LargeBinary)
     mfa_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    # F-02: set by `maintenance bootstrap-admin`; cleared once MFA + password replacement are done.
+    bootstrap_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     tokens_valid_after: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()

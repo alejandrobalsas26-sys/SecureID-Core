@@ -35,6 +35,7 @@ class Subject:
     email: str
     role: Role
     department_id: uuid.UUID | None
+    bootstrap_pending: bool = False  # F-02: bootstrap admin without MFA + password replacement yet
 
 
 @dataclass(frozen=True)
@@ -108,6 +109,9 @@ def _decide(subject: Subject, action: str, env: Environment, cfg: PolicyConfig) 
     grant = PERMISSIONS.get(Role(subject.role), {}).get(act)
     if grant is None:
         return Decision(False, action, "rbac_denied", rule="RBAC", escalation_attempt=True, privileged=privileged)
+    if privileged and subject.bootstrap_pending:
+        # Independent of REQUIRE_MFA_FOR_PRIVILEGED: a bootstrap credential never grants privilege.
+        return Decision(False, action, "bootstrap_incomplete", rule="BOOTSTRAP", privileged=privileged)
 
     for rule in ACTION_RULES.get(act, ()):
         if rule is Rule.ABAC_01_WORK_HOURS and not within_working_hours(env.now, cfg):

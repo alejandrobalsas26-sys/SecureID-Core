@@ -19,6 +19,7 @@ FastAPI · SQLAlchemy 2 · Alembic · PostgreSQL 16 · Redis 7 · Docker Compose
 | 3 · Metodología de pentest | [`docs/audit/pentest-methodology.md`](docs/audit/pentest-methodology.md) · [`burp-templates.md`](docs/audit/burp-templates.md) · [`vulnerability-report-template.md`](docs/audit/vulnerability-report-template.md) |
 | 4 · Remediación y defensa | [`docs/audit/remediation-workflow.md`](docs/audit/remediation-workflow.md) · [`docs/presentation/defense-outline.md`](docs/presentation/defense-outline.md) |
 | Trazabilidad | [`docs/requirements/traceability.md`](docs/requirements/traceability.md) · [`PROGRESS.md`](PROGRESS.md) |
+| 1.2.0 · Operación segura | [`06-anchor-backup-restore.md`](docs/security-hardening/06-anchor-backup-restore.md) · [`07-admin-bootstrap.md`](docs/security-hardening/07-admin-bootstrap.md) · [`08-audit-readiness.md`](docs/security-hardening/08-audit-readiness.md) · [`RELEASE-NOTES-1.2.0.md`](RELEASE-NOTES-1.2.0.md) |
 
 ## 1. Instalación en Ubuntu Server 22.04 LTS
 
@@ -150,9 +151,21 @@ docs/           fases 1–4
 | Perfil | Uso | Cómo |
 |---|---|---|
 | `lab` (defecto) | Evaluación y demo: cuentas sintéticas, Swagger | `docker compose up -d --build` |
-| `hardened` | Despliegue endurecido: sin cuentas demo (se desactivan si existían), sin Swagger, validaciones estrictas | `DEPLOYMENT_PROFILE=hardened ENABLE_DOCS=false SEED_DEMO_DATA=false PUBLIC_BASE_URL=https://<host> docker compose up -d` |
+| `hardened` | Despliegue endurecido: sin cuentas demo (se desactivan si existían), sin Swagger, MFA obligatorio para privilegios, validaciones estrictas. **Primer admin**: `maintenance bootstrap-admin` ([07](docs/security-hardening/07-admin-bootstrap.md)) | `DEPLOYMENT_PROFILE=hardened ENABLE_DOCS=false SEED_DEMO_DATA=false PUBLIC_BASE_URL=https://<host> docker compose up -d` |
 | HTTP dev | Depuración local sin TLS, solo 127.0.0.1:8000 | `docker compose -f compose.yaml -f compose.http-dev.yaml up -d` |
 
 ## 8. Seguridad: hardening y riesgos residuales
 Informe completo: [`docs/security-hardening/README.md`](docs/security-hardening/README.md) (línea base, hallazgos, correcciones,
 evidencias reales y riesgos residuales).
+
+### Operación (1.2.0)
+```bash
+docker compose --profile maintenance run --rm maintenance status                       # estado del ancla
+docker compose --profile maintenance run --rm maintenance backup-anchor --operator X --ticket Y
+docker compose --profile maintenance run --rm maintenance restore-anchor <backup> --operator X --ticket Y [--confirm]
+docker compose --profile maintenance run --rm maintenance bootstrap-admin --operator X --ticket Y --email E [--confirm]
+```
+`/health/ready` devuelve 503 con `audit_reason` si el escritor del audit no puede persistir (cualquier worker), el volumen
+del ancla está lleno/no escribible o ancla y BD discrepan ([08](docs/security-hardening/08-audit-readiness.md)).
+Swagger (`lab`) se sirve desde la imagen, sin CDN, con CSP `script-src 'self'`.
+

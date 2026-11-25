@@ -272,7 +272,7 @@ def status() -> dict[str, Any]:
         out["tail_problem"] = svc._tail_problem(db, count_lines=True)
         ev = []
         for name in anchor.list_quarantine():
-            if anchor.QUARANTINE_RE.match(name) or anchor.RECONCILE_RE.match(name):
+            if anchor.QUARANTINE_RE.match(name) or anchor.RECONCILE_RE.match(name) or anchor.RESTORE_RE.match(name):
                 entry = {"name": name, "logged": svc._evidence_logged(db, name)}
                 if anchor.RECONCILE_RE.match(name):
                     entry["manifest_status"] = (_manifest(os.path.join(anchor.quarantine_dir(), name)) or {}).get("status")

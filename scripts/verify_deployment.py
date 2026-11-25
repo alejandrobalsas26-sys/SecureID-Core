@@ -93,7 +93,7 @@ def main() -> int:
     a = ap.parse_args()
     P = a.project
     base = f"https://localhost:{a.https_port}" if a.https_port != "443" else "https://localhost"
-    image = "secureid-core:1.1.0"
+    image = "secureid-core:1.2.0"
 
     # ---------------------------------------------------------------- services
     ps = [json.loads(line) for line in sh("docker", "compose", "-p", P, "ps", "-a", "--format", "json").splitlines() if line.strip()]
@@ -290,6 +290,26 @@ print(json.dumps(res))
     check("db: NO monta el ancla externa del audit", "/var/lib/secureid/anchor" not in db_mounts)
     rw = subprocess.run(["docker", "exec", app_id, "sh", "-c", "touch /srv/x"], capture_output=True)
     check("app: escritura en /srv denegada", rw.returncode != 0)
+    # VM-AUDIT 1.2.0: PID 1 reaps orphans (F-12) and db/redis run with a minimal capability set (F-10)
+    check("app: init (tini) como PID 1", insp["HostConfig"].get("Init") is True)
+    for svc, allowed in (("db", {"CHOWN", "DAC_OVERRIDE", "FOWNER", "SETGID", "SETUID"}),
+                         ("redis", {"CHOWN", "SETGID", "SETUID"})):
+        hc = json.loads(sh("docker", "inspect", cid(svc)))[0]["HostConfig"]
+        added = {c.replace("CAP_", "") for c in (hc.get("CapAdd") or [])}
+        check(f"{svc}: cap_drop ALL + cap_add mínimo", "ALL" in (hc.get("CapDrop") or []) and added <= allowed,
+              f"drop={hc.get('CapDrop')} add={sorted(added)}")
+    try:  # raw fetch: /docs is HTML, not JSON
+        with urllib.request.urlopen(urllib.request.Request(f"{base}/docs"), context=ctx, timeout=15) as r:
+            docs_status, docs_html, docs_csp = r.status, r.read().decode(errors="replace"), r.headers.get("content-security-policy", "")
+    except urllib.error.HTTPError as e:
+        docs_status, docs_html, docs_csp = e.code, "", ""
+    if docs_status == 200:
+        check("lab: /docs autoalojado (sin CDN) con CSP script-src 'self'",
+              "script-src 'self'" in docs_csp and "cdn." not in docs_html and "/docs/static/swagger-ui-bundle.js" in docs_html,
+              docs_csp)
+    else:
+        check("hardened: /docs y /openapi.json no expuestos (404)",
+              docs_status == 404 and http("GET", f"{base}/openapi.json", ctx=ctx)[0] == 404, str(docs_status))
 
     os.unlink(ca.name)
     failed = [n for n, ok in RESULTS if not ok]

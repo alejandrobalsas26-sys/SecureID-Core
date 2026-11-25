@@ -45,6 +45,7 @@ _DENY_MESSAGES = {
     "outside_working_hours": "Acción no permitida fuera del horario laboral",
     "source_ip_not_allowed": "Acceso no permitido desde esta dirección IP",
     "mfa_required": "Esta acción requiere autenticación multifactor",
+    "bootstrap_incomplete": "Complete el arranque de la cuenta: enrole MFA y reemplace la contraseña temporal",
 }
 
 
@@ -61,7 +62,8 @@ def _load_subject(user_id: uuid.UUID) -> tuple[Subject | None, datetime | None, 
         user = db.get(User, user_id)
         if user is None:
             return None, None, False
-        subj = Subject(id=user.id, email=user.email, role=Role(user.role), department_id=user.department_id)
+        subj = Subject(id=user.id, email=user.email, role=Role(user.role), department_id=user.department_id,
+                       bootstrap_pending=user.bootstrap_expires_at is not None)
         return subj, user.tokens_valid_after, user.is_active
     finally:
         db.close()

@@ -24,19 +24,28 @@ def test_variant_and_canonical_target_same_account(client, f):
     assert login(client, "norm@ＳECUREID.lab").status_code == 200 and u
 
 
-def test_rate_limit_atomic_under_concurrency(app):
+def test_rate_limit_atomic_under_concurrency(app, monkeypatch):
+    # VM-AUDIT F-15: under CPU emulation (QEMU/TCG) 15 concurrent Argon2 logins could exceed the
+    # 5 s audit writer lock; the thread then died and the count was short. The property under
+    # test is the limiter's atomicity, so the lock wait is widened and thread errors are surfaced.
+    from app.core.config import get_settings
+    monkeypatch.setattr(get_settings(), "AUDIT_LOCK_TIMEOUT_MS", 60_000)
     codes = []
     lock = threading.Lock()
 
     def attempt(i):
-        with make_client(app, ip="10.88.0.1") as c:
-            r = login(c, f"nobody{i}@t.lab", "whatever-pass-1")
-            with lock:
-                codes.append(r.status_code)
+        try:
+            with make_client(app, ip="10.88.0.1") as c:
+                r = login(c, f"nobody{i}@t.lab", "whatever-pass-1")
+                out = r.status_code
+        except Exception as exc:  # pragma: no cover - reported in the assertion
+            out = f"error:{type(exc).__name__}"
+        with lock:
+            codes.append(out)
     ts = [threading.Thread(target=attempt, args=(i,)) for i in range(15)]
     [t.start() for t in ts]
     [t.join() for t in ts]
-    assert codes.count(429) == 10 and len(codes) == 15
+    assert len(codes) == 15 and codes.count(429) == 10, codes
 
 
 def test_password_reset_recovers_locked_account(client, f):

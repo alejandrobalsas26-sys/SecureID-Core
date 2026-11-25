@@ -81,6 +81,10 @@ class SecurityHeadersMiddleware:
         (b"permissions-policy", b"geolocation=(), camera=(), microphone=()"),
     ]
 
+    _DOCS_CSP = (b"default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+                 b"img-src 'self' data:; font-src 'self' data:; connect-src 'self'; "
+                 b"base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+
     def __init__(self, app) -> None:
         self.app = app
 
@@ -98,6 +102,10 @@ class SecurityHeadersMiddleware:
                 if not is_docs:
                     hdrs.append((b"content-security-policy", b"default-src 'none'; frame-ancestors 'none'"))
                     hdrs.append((b"cache-control", b"no-store"))
+                else:
+                    # F-11: Swagger UI is self-hosted; no third-party origin, no inline script.
+                    # style-src needs 'unsafe-inline' (swagger-ui sets style attributes at runtime).
+                    hdrs.append((b"content-security-policy", self._DOCS_CSP))
                 message["headers"] = hdrs
             await send(message)
 

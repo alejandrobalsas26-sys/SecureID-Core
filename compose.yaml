@@ -40,6 +40,11 @@ x-app-env: &app-env
   AUDIT_VERIFY_RATE_WINDOW_SECONDS: ${AUDIT_VERIFY_RATE_WINDOW_SECONDS:-60}
   AUDIT_VERIFY_MAX_SECONDS: ${AUDIT_VERIFY_MAX_SECONDS:-300}
   AUDIT_READY_CACHE_SECONDS: ${AUDIT_READY_CACHE_SECONDS:-2}
+  # F-05/F-07/F-02 (auditoría final en VM)
+  AUDIT_FAILURE_WINDOW_SECONDS: ${AUDIT_FAILURE_WINDOW_SECONDS:-30}
+  AUDIT_ANCHOR_MIN_FREE_BYTES: ${AUDIT_ANCHOR_MIN_FREE_BYTES:-65536}
+  AUDIT_FAILURE_LOG_BURST: ${AUDIT_FAILURE_LOG_BURST:-20}
+  BOOTSTRAP_TTL_HOURS: ${BOOTSTRAP_TTL_HOURS:-24}
   MAIL_BACKEND: smtp
   SMTP_HOST: mailpit
   SMTP_PORT: "1025"
@@ -56,10 +61,11 @@ x-hardening: &hardening
 services:
   init:
     build: { context: ., target: runtime }
-    image: secureid-core:1.1.0
+    image: secureid-core:1.2.0
     entrypoint: ["python", "/srv/scripts/generate_secrets.py"]
     command: ["/run/secureid", "--admin-dir", "/run/secureid-admin", "--tls-dir", "/run/secureid-tls",
-              "--app-writable", "/var/lib/secureid/anchor", "--chown"]
+              "--app-writable", "/var/lib/secureid/anchor", "--app-writable", "/var/lib/secureid/anchor-backups",
+              "--app-writable", "/var/lib/secureid/bootstrap", "--chown"]
     environment:
       TLS_SANS: ${TLS_SANS:-localhost,secureid.lab,127.0.0.1,::1}
     user: "0:0"
@@ -72,6 +78,8 @@ services:
       - secrets-admin:/run/secureid-admin
       - tls:/run/secureid-tls
       - audit-anchor:/var/lib/secureid/anchor
+      - anchor-backups:/var/lib/secureid/anchor-backups
+      - bootstrap:/var/lib/secureid/bootstrap
     restart: "no"
 
   db:
@@ -96,6 +104,10 @@ services:
     networks: [backend]
     restart: unless-stopped
     security_opt: ["no-new-privileges:true"]
+    # Mínimos privilegios: el entrypoint (root) solo necesita chown/chmod del PGDATA y bajar a `postgres`.
+    # PENDIENTE de validar con la imagen oficial postgres:16-alpine (aquí: imagen sustituta, ver docs).
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETGID, SETUID]
     mem_limit: 512m
     pids_limit: 200
 
@@ -115,6 +127,9 @@ services:
     networks: [backend]
     restart: unless-stopped
     security_opt: ["no-new-privileges:true"]
+    # Mínimos privilegios: chown de /data y bajar a `redis`. PENDIENTE de validar con redis:7-alpine oficial.
+    cap_drop: [ALL]
+    cap_add: [CHOWN, SETGID, SETUID]
     mem_limit: 256m
     pids_limit: 100
 
@@ -128,7 +143,7 @@ services:
     mem_limit: 128m
 
   migrate:
-    image: secureid-core:1.1.0   # construida por el servicio `init` (misma imagen)
+    image: secureid-core:1.2.0   # construida por el servicio `init` (misma imagen)
     pull_policy: never
     command: ["migrate"]
     environment:
@@ -145,7 +160,7 @@ services:
     <<: *hardening
 
   app:
-    image: secureid-core:1.1.0
+    image: secureid-core:1.2.0
     pull_policy: never
     command: ["serve"]
     environment: *app-env
@@ -163,18 +178,24 @@ services:
     read_only: true
     tmpfs: ["/tmp:size=16m,mode=1777"]
     restart: unless-stopped
+    # tini como PID 1: recoge procesos huérfanos (zombis) reasignados al PID 1 (F-12)
+    init: true
     <<: *hardening
     mem_limit: 512m
     pids_limit: 200
 
-  # Mantenimiento del ancla del audit (05-anchor-recovery.md §4). NO arranca con `up`:
+  # Mantenimiento (05-anchor-recovery.md, 06-anchor-backup-restore.md, 07-admin-bootstrap.md). NO arranca con `up`:
   #   docker compose --profile maintenance run --rm maintenance status
   #   docker compose --profile maintenance run --rm maintenance quarantine-orphan --operator X --ticket Y [--confirm]
-  # Funciona con `app` detenida o en bucle de reinicio (solo depende de `db`). Mismos privilegios que la app:
+  #   docker compose --profile maintenance run --rm maintenance backup-anchor --operator X --ticket Y
+  #   docker compose --profile maintenance run --rm maintenance restore-anchor <backup> --operator X --ticket Y [--confirm]
+  #   docker compose --profile maintenance run --rm maintenance bootstrap-admin --operator X --ticket Y --email E [--confirm]
+  # Funciona con `app` detenida o en bucle de reinicio (depende de `init` y `db`). Mismos privilegios que la app:
   # rol de BD secureid_app, volumen del ancla, sin secrets-admin, sin red hacia el proxy ni salida a Internet.
+  # Volúmenes propios (solo maintenance): anchor-backups (copias firmadas) y bootstrap (credencial temporal 0600).
   maintenance:
     profiles: ["maintenance"]
-    image: secureid-core:1.1.0
+    image: secureid-core:1.2.0
     pull_policy: never
     entrypoint: ["/srv/scripts/entrypoint.sh", "python", "/srv/scripts/audit_reconcile.py"]
     command: ["status"]
@@ -182,8 +203,12 @@ services:
     volumes:
       - secrets:/run/secureid:ro
       - audit-anchor:/var/lib/secureid/anchor
+      - anchor-backups:/var/lib/secureid/anchor-backups
+      - bootstrap:/var/lib/secureid/bootstrap
     depends_on:
+      init: { condition: service_completed_successfully }
       db: { condition: service_healthy }
+      redis: { condition: service_healthy }
     networks: [backend]
     read_only: true
     tmpfs: ["/tmp:size=16m,mode=1777"]
@@ -223,7 +248,7 @@ services:
   tests:
     profiles: ["test"]
     build: { context: ., target: test }
-    image: secureid-core:1.1.0-test
+    image: secureid-core:1.2.0-test
     command: ["test"]
     user: "0:0"
     environment:
@@ -234,6 +259,15 @@ services:
       # el flag Secure se verifica aparte (test_csrf_cookies.py::test_secure_flag_set_when_tls).
       ADMIN_ALLOWED_NETWORKS: 127.0.0.1/32,::1/128
       COOKIE_SECURE: "false"
+      # Los tests congelan el reloj y asumen la franja ABAC por defecto: el .env del laboratorio
+      # (p. ej. ABAC_WORK_END=23:59 para demos fuera de horario) no debe filtrarse a la suite (F-15).
+      ABAC_TIMEZONE: America/Panama
+      ABAC_WORK_START: "07:00"
+      ABAC_WORK_END: "18:00"
+      ABAC_WORK_DAYS: mon,tue,wed,thu,fri,sat,sun
+      DEPLOYMENT_PROFILE: lab
+      APP_ENV: test
+      ENABLE_DOCS: "true"
     volumes:
       - secrets:/run/secureid:ro
       - secrets-admin:/run/secureid-admin:ro
@@ -261,3 +295,5 @@ volumes:
   secrets-admin: {}
   tls: {}
   audit-anchor: {}
+  anchor-backups: {}
+  bootstrap: {}

@@ -86,9 +86,11 @@ def _clean_state(request):
     from app.audit import service as _svc
     _svc._stats["evidence_scan"] = True
     _svc._invalidate_ready()
+    _svc._sink.update(window_start=float("-inf"), count=0, suppressed={})  # per-worker log budget (F-07)
+    _svc._clear_state["last_check"] = 0.0
     from app.auth.ratelimit import get_redis
     r = get_redis()
-    for pattern in ("rl:*", "totp:*"):
+    for pattern in ("rl:*", "totp:*", "audit:*"):
         for k in r.scan_iter(match=pattern, count=500):
             r.delete(k)
     from app.services import mailer

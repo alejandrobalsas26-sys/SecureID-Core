@@ -40,14 +40,17 @@ def create_app() -> FastAPI:
     app = FastAPI(
         lifespan=_lifespan,
         title=settings.APP_NAME,
-        version="1.0.0",
+        version="1.2.0",
         description="API de identidad y control de acceso (RBAC + ABAC, PDP/PEP, audit log inmutable).",
-        docs_url="/docs" if docs else None,
+        docs_url=None,  # self-hosted Swagger UI below (F-11): no CDN, strict CSP
         redoc_url=None,
         openapi_url="/openapi.json" if docs else None,
     )
     for r in (health.router, auth.router, users.router, expenses.router, admin.router, audit.router):
         app.include_router(r)
+    if docs:
+        from app.api import docs as docs_ui
+        docs_ui.install(app, settings.APP_NAME)
     install_error_handlers(app)
 
     # add_middleware prepends: last added = outermost.
