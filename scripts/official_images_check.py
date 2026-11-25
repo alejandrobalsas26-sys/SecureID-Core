@@ -200,6 +200,10 @@ def main() -> int:
     if b.returncode:
         return finish(ev, project, a, deployed=False)
     up = run([*dc, "up", "-d"], ev / "compose-up.txt", timeout=1800)
+    if up.returncode != 0 and wait_healthy(project, "app") == "healthy":
+        # A slow first start can outlast the app healthcheck window, so compose gives up on the proxy that
+        # depends on it ("dependency failed to start"); once app is healthy, `up -d` is idempotent.
+        up = run([*dc, "up", "-d"], ev / "compose-up-retry.txt", timeout=1800)
     states = {s: wait_healthy(project, s) for s in ("db", "redis", "app", "proxy")}
     run([*dc, "ps", "-a"], ev / "compose-ps.txt")
     run([*dc, "logs", "--no-color"], ev / "compose-logs.txt")
