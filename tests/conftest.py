@@ -88,6 +88,7 @@ def _clean_state(request):
     _svc._invalidate_ready()
     _svc._sink.update(window_start=float("-inf"), count=0, suppressed={})  # per-worker log budget (F-07)
     _svc._clear_state["last_check"] = 0.0
+    _svc._stats["quarantine_mark"] = None
     from app.auth.ratelimit import get_redis
     r = get_redis()
     for pattern in ("rl:*", "totp:*", "audit:*"):

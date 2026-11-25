@@ -64,6 +64,12 @@ Si este archivo contradice el enunciado, manda el enunciado.
 16. **Perfiles**: `DEPLOYMENT_PROFILE=lab|hardened`. `hardened` desactiva las cuentas demo (`@secureid.lab`) y exige TLS
     y docs desactivadas.
 
+14. **Release 1.2.0 (auditoría en VM)**: readiness usa un flag compartido en Redis (`audit:writer:degraded`, TTL) + sondas
+    de espacio/escritura del volumen del ancla (`08-audit-readiness.md`); la marca `quarantine_mark` (mtime del directorio
+    de cuarentena) solo puede AÑADIR un escaneo de evidencia, nunca saltarse una comprobación. Primer admin hardened:
+    `maintenance bootstrap-admin` (`07-admin-bootstrap.md`, regla `BOOTSTRAP` del PDP). Backup/restore del ancla con
+    manifiesto firmado (`06-anchor-backup-restore.md`); nunca reconstruir evidencia desde la BD sin `--accept-db-tail`.
+
 ## Convenciones
 - Código, identificadores y nombres de archivo en inglés; documentación y mensajes al usuario en español.
 - Cada endpoint declara `name="recurso:accion"` y tiene entrada en `app/policies/registry.py`.

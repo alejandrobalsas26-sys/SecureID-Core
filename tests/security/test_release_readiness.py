@@ -273,3 +273,31 @@ def test_reserved_domain_variants_never_store_a_guard_matching_account(raw, app,
     with admin_engine.connect() as conn:
         n = conn.execute(text("SELECT count(*) FROM users WHERE email LIKE '%@secureid.lab'")).scalar_one()
     assert n == 0
+
+
+# ------------------------------------------------- evidence across workers ---
+def test_evidence_quarantined_by_another_worker_is_logged_by_this_one(monkeypatch, admin_engine):
+    """Found in the VM (1.2.0 validation): the chain event for an aborted anchor write was only
+    written by the worker that quarantined it. Now any worker notices the shared quarantine
+    directory changed and logs the evidence on its next write."""
+    from app.audit import service
+    from app.audit.service import AuditWriteError, _lock, _settle
+    from app.core.config import get_settings
+    from app.db.session import get_sessionmaker
+    from tests.conftest import audit_events
+    monkeypatch.setattr(get_settings(), "AUDIT_CHECKPOINT_EVERY", 3)
+    _record("a")
+    _record("b")
+    state = _arm_enospc(monkeypatch)
+    with pytest.raises(AuditWriteError):
+        _record("c")
+    state["armed"] = False
+    with get_sessionmaker()() as db:  # "worker B" settles: intent → quarantine
+        _lock(db)
+        assert _settle(db)
+        db.commit()
+    # "worker A" never flagged anything and last scanned before the quarantine existed
+    service._stats["evidence_scan"] = False
+    service._stats["quarantine_mark"] = None
+    _record("d")
+    assert audit_events(admin_engine, "audit.anchor_write_aborted")

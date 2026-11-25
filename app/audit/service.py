@@ -92,7 +92,9 @@ class AuditEvent:
 _stats_lock = threading.Lock()
 _stats = {"failures": 0, "last_failure_ts": 0.0, "anchor_failures": 0, "last_anchor_failure_ts": 0.0,
           # Unlogged recovery evidence may exist (set at import, after any repair, at startup).
-          "evidence_scan": True}
+          "evidence_scan": True,
+          # mtime of the quarantine directory at this worker's last empty scan (shared FS state)
+          "quarantine_mark": None}
 
 
 def _note_failure(kind: str = "failures") -> None:
@@ -213,6 +215,21 @@ _ready = {"ts": float("-inf"), "ok": False}
 
 def _invalidate_ready() -> None:
     _ready["ts"] = float("-inf")
+
+
+def _quarantine_mark() -> int | None:
+    try:
+        return os.stat(anchor.quarantine_dir()).st_mtime_ns
+    except OSError:
+        return None
+
+
+def _evidence_scan_due() -> tuple[bool, int | None]:
+    """Scan for unlogged recovery evidence when this worker flagged it OR when the shared
+    quarantine directory changed since this worker last scanned (another worker/process
+    quarantined something). One stat per write; it can only ADD a scan, never skip one."""
+    mark = _quarantine_mark()
+    return bool(_stats["evidence_scan"]) or mark != _stats.get("quarantine_mark"), mark
 
 
 def _flag_evidence_scan() -> None:
@@ -643,10 +660,12 @@ def _run(ev: AuditEvent | None) -> None:
             if _settle(db):
                 db.commit()
                 continue
-            item = _next_unlogged_evidence(db) if _stats["evidence_scan"] else None
+            scan, qmark = _evidence_scan_due()
+            item = _next_unlogged_evidence(db) if scan else None
             if item is None:
                 with _stats_lock:
                     _stats["evidence_scan"] = False
+                    _stats["quarantine_mark"] = qmark
                 if ev is None:
                     db.commit()
                     return
