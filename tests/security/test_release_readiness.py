@@ -189,11 +189,12 @@ def test_real_enospc_two_uvicorn_workers_shared_readiness(f, tiny_anchor_volume)
                ADMIN_ALLOWED_NETWORKS="127.0.0.1/32", COOKIE_SECURE="false", ENABLE_DOCS="false")
     log = tiny_anchor_volume.parent / "uvicorn.log"
     proc = subprocess.Popen([sys.executable, "-m", "uvicorn", "app.main:create_app", "--factory", "--workers", "2",
-                             "--host", "127.0.0.1", "--port", str(port), "--no-access-log"],
+                             "--host", "127.0.0.1", "--port", str(port), "--no-access-log",
+                             "--timeout-worker-healthcheck", "60"],  # same tolerance as the image (F-12)
                             env=env, stdout=open(log, "wb"), stderr=subprocess.STDOUT, start_new_session=True)
     base = f"http://127.0.0.1:{port}"
     try:
-        for _ in range(120):
+        for _ in range(480):  # up to 120 s: CPU emulation (QEMU/TCG) start-up is slow
             try:
                 if _get(base + "/health/live")[0] == 200:
                     break

@@ -33,8 +33,11 @@ case "${1:-serve}" in
   serve)
     # --no-proxy-headers: uvicorn must NOT rewrite the client IP from X-Forwarded-For;
     # the app's own TRUSTED_PROXIES logic is the single source of truth (ABAC-02).
+    # --timeout-worker-healthcheck (F-12): uvicorn's default (5 s) kills workers whose start-up (imports +
+    # O(n) audit verification in the lifespan) is slow — observed under CPU emulation in the VM audit.
     exec uvicorn app.main:create_app --factory --host 0.0.0.0 --port 8000 \
-      --no-server-header --no-proxy-headers --no-date-header --workers "${WEB_CONCURRENCY:-2}" ;;
+      --no-server-header --no-proxy-headers --no-date-header --workers "${WEB_CONCURRENCY:-2}" \
+      --timeout-worker-healthcheck "${WORKER_HEALTHCHECK_TIMEOUT:-30}" ;;
   migrate)
     alembic upgrade head
     # lab: seeds synthetic accounts if SEED_DEMO_DATA=true · hardened: never seeds and disables leftovers
