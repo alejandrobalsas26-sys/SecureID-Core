@@ -275,7 +275,8 @@ def main() -> int:
 
     # 5) deployment verification
     py = sys.executable
-    v = run([py, "scripts/verify_deployment.py", "--project", project, "--https-port", str(https), "--image", app_image],
+    v = run([py, "scripts/verify_deployment.py", "--project", project, "--https-port", str(https),
+             "--http-port", str(http_), "--image", app_image],
             ev / "verify-deployment.txt", timeout=1800)
     last = [ln for ln in v.stdout.splitlines() if "comprobaciones OK" in ln]
     res("scripts/verify_deployment.py", "PASS" if v.returncode == 0 else "FAIL", last[-1] if last else v.stderr[-200:])

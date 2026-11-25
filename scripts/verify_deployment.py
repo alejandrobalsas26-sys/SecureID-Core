@@ -87,6 +87,7 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--project", default="secureid-core")
     ap.add_argument("--https-port", default="443")
+    ap.add_argument("--http-port", default="80", help="puerto HTTP publicado por el proxy (redirección a HTTPS)")
     ap.add_argument("--privileged-checks", action="store_true")
     ap.add_argument("--image", default="secureid-core:1.2.0",
                     help="imagen de la app usada como utilitaria para leer volúmenes (p. ej. la del proyecto aislado)")
@@ -107,7 +108,10 @@ def main() -> int:
     published = {s["Service"]: [p for p in (s.get("Publishers") or []) if p.get("PublishedPort")] for s in ps}
     for svc in ("db", "redis", "app", "migrate"):
         check(f"{svc}: sin puertos publicados", not published.get(svc), str(published.get(svc)))
-    check("proxy publica 443 y 80", {p["PublishedPort"] for p in published.get("proxy", [])} >= {80, 443} or a.https_port != "443")
+    # The published ports are the ones THIS deployment was configured with (isolated runs use free ports).
+    want = {int(a.https_port), int(a.http_port)}
+    check(f"proxy publica {a.https_port} y {a.http_port}", {p["PublishedPort"] for p in published.get("proxy", [])} >= want,
+          str(published.get("proxy")))
     check("mailpit solo en 127.0.0.1", all(p["URL"] in ("127.0.0.1",) for p in published.get("mailpit", [])),
           str(published.get("mailpit")))
 
@@ -131,7 +135,8 @@ def main() -> int:
     except (urllib.error.URLError, ssl.SSLError, OSError):
         tls11 = True
     check("TLS 1.1 rechazado", tls11)
-    st, _, hdr = http("GET", "http://localhost/api/v1/users/me")
+    # Port-aware: with a fixed :80 an isolated run would probe whichever OTHER deployment owns port 80 (R-05).
+    st, _, hdr = http("GET", f"http://localhost{'' if a.http_port == '80' else ':' + a.http_port}/api/v1/users/me")
     check("HTTP → 301 a HTTPS", st == 301 and hdr.get("location", "").startswith("https://"), str(st))
 
     # ---------------------------------------------------------- smoke (HTTPS)
