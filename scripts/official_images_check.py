@@ -163,14 +163,22 @@ def main() -> int:
     # local time (ABAC-01 itself is covered by the suite with a frozen clock).
     env = dict(os.environ, HTTPS_PORT=str(https), HTTP_PORT=str(http_), ABAC_WORK_START="00:00", ABAC_WORK_END="24:00",
                DEPLOYMENT_PROFILE="lab", ENABLE_DOCS="true")
-    rendered = run(["docker", "compose", "--profile", "test", "--profile", "maintenance", "-f", "compose.yaml", "config"],
-                   ev / "compose-config-original.txt", env=env)
+    # Render UNDER THE ISOLATED PROJECT NAME: compose writes explicit resource names (`name: <project>_pgdata`…);
+    # rendering with the default name would make this run reuse — and `down -v` delete — the volumes of an
+    # existing `secureid-core` project. (Bug found by the self-test in the VM before release.)
+    rendered = run(["docker", "compose", "-p", project, "--profile", "test", "--profile", "maintenance", "-f", "compose.yaml",
+                    "config"], ev / "compose-config-original.txt", env=env)
     if rendered.returncode != 0:
         res("compose config", "FAIL", rendered.stderr[-300:])
         return finish(ev, project, a, deployed=False)
     text = rendered.stdout.replace("172.30.", prefix + ".")
     text = re.sub(r'(host_ip: 127\.0\.0\.1\n\s+target: 8025\n\s+published: )"?8025"?', rf'\g<1>"{mail}"', text)
     text = re.sub(r"^name: .*$", f"name: {project}", text, flags=re.M)
+    names = re.findall(r"^\s*name:\s*(\S+)\s*$", text, flags=re.M)
+    foreign = [n for n in names if not n.startswith(project)]
+    if foreign:  # safety net: never touch resources outside the isolated project
+        res("compose aislado: todos los recursos con el prefijo del proyecto aislado", "FAIL", f"ajenos: {foreign}")
+        return finish(ev, project, a, deployed=False)
     iso = ev / "compose.isolated.yaml"
     iso.write_text(text, encoding="utf-8")
     res("compose aislado (puertos y subred libres)", "PASS",
@@ -179,7 +187,7 @@ def main() -> int:
 
     # 3) build + deploy (lab)
     b = run([*dc, "--profile", "test", "build"], ev / "build.txt", timeout=3600)
-    res("build app + tests (Dockerfile del proyecto, base python:3.13-slim oficial)", "PASS" if b.returncode == 0 else "FAIL",
+    res("build app + tests (Dockerfile del proyecto" + ("" if a.skip_pull else ", base python:3.13-slim oficial") + ")", "PASS" if b.returncode == 0 else "FAIL",
         b.stderr.strip()[-200:] if b.returncode else "")
     if b.returncode:
         return finish(ev, project, a, deployed=False)
@@ -187,14 +195,14 @@ def main() -> int:
     states = {s: wait_healthy(project, s) for s in ("db", "redis", "app", "proxy")}
     run([*dc, "ps", "-a"], ev / "compose-ps.txt")
     run([*dc, "logs", "--no-color"], ev / "compose-logs.txt")
-    res("despliegue lab con imágenes oficiales", "PASS" if up.returncode == 0 and all(v == "healthy" for v in states.values()) else "FAIL",
-        json.dumps(states))
+    label = "despliegue lab con imágenes oficiales" if not a.skip_pull else "despliegue lab (imágenes locales; origen NO validado)"
+    res(label, "PASS" if up.returncode == 0 and all(v == "healthy" for v in states.values()) else "FAIL", json.dumps(states))
     for svc, allowed in (("db", {"CHOWN", "DAC_OVERRIDE", "FOWNER", "SETGID", "SETUID"}),
                          ("redis", {"CHOWN", "SETGID", "SETUID", "DAC_READ_SEARCH"})):
         hc = json.loads(run(["docker", "inspect", f"{project}-{svc}-1"]).stdout or "[{}]")[0].get("HostConfig", {})
         added = {c.replace("CAP_", "") for c in hc.get("CapAdd") or []}
         ok = "ALL" in (hc.get("CapDrop") or []) and added <= allowed and states.get(svc) == "healthy"
-        res(f"{svc} oficial arranca con cap_drop ALL + cap_add mínimo (F-10)", "PASS" if ok else "FAIL", f"cap_add={sorted(added)} health={states.get(svc)}")
+        res(f"{svc}{'' if a.skip_pull else ' oficial'} arranca con cap_drop ALL + cap_add mínimo (F-10)", "PASS" if ok else "FAIL", f"cap_add={sorted(added)} health={states.get(svc)}")
 
     ca = ev / "lab-ca.crt"
     ca.write_text(run(["docker", "run", "--rm", "-v", f"{project}_tls:/t:ro", "--entrypoint", "cat", "secureid-core:1.2.0",
@@ -238,6 +246,9 @@ def finish(ev: Path, project: str, a, deployed: bool) -> int:
     if deployed and not a.keep:
         p = run(["docker", "compose", "-p", project, "-f", str(ev / "compose.isolated.yaml"), "--profile", "test",
                  "--profile", "maintenance", "down", "-v", "--remove-orphans"], ev / "cleanup.txt")
+        left = [v for v in run(["docker", "volume", "ls", "-q"]).stdout.split() if v.startswith(project + "_")]
+        for v in left:  # e.g. created by a `docker run -v <project>_tls` after the stack was gone
+            run(["docker", "volume", "rm", v])
         res("limpieza (solo el proyecto aislado)", "PASS" if p.returncode == 0 else "FAIL", project)
     elif deployed:
         res("limpieza", "SKIP", f"--keep: {project} sigue en marcha")
