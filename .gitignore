@@ -11,3 +11,23 @@ __pycache__/
 venv/
 .devstack/
 *.egg-info/
+
+# Local configuration and secrets
+.env
+.env.*
+!.env.example
+*.key
+*.p12
+*.pfx
+secureid-lab-ca.crt
+demo_credentials.txt
+
+# Python
+__pycache__/
+.pytest_cache/
+.venv/
+venv/
+*.pyc
+
+# Local validation artifacts
+official-validation-*/
